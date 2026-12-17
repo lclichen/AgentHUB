@@ -1,0 +1,497 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname, join, normalize, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { ServiceError } from "../errors.ts";
+import { HubService, type HubServiceOptions } from "../services/hub.ts";
+import type { ImportFormat } from "../importer/types.ts";
+import type { RunEventRow } from "../storage/store.ts";
+
+export interface HubServerOptions extends HubServiceOptions {
+  port?: number;
+  host?: string;
+  apiToken?: string;
+}
+
+export interface RunningHubServer {
+  server: ReturnType<typeof createServer>;
+  hub: HubService;
+  port: number;
+  host: string;
+  url: string;
+  close: () => Promise<void>;
+}
+
+const DEFAULT_MAX_JSON = 2 * 1024 * 1024;
+const DEFAULT_MAX_UPLOAD = 200 * 1024 * 1024;
+const PUBLIC_DIR = fileURLToPath(new URL("../../public/", import.meta.url));
+
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+function terminalRunStatus(status: string): boolean {
+  return ["succeeded", "failed", "cancelled", "needs-human"].includes(status);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function decodeSegment(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new ServiceError(400, "invalid URL encoding");
+  }
+}
+
+async function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buffer.length;
+    if (total > maxBytes) {
+      throw new ServiceError(413, `request body exceeds ${maxBytes} bytes`, { code: "payload_too_large" });
+    }
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function readJson(req: IncomingMessage, maxBytes = DEFAULT_MAX_JSON): Promise<Record<string, unknown>> {
+  const body = await readBody(req, maxBytes);
+  if (body.length === 0) return {};
+  const text = body.toString("utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new ServiceError(400, "request body must be valid JSON");
+  }
+  if (!isRecord(parsed)) throw new ServiceError(400, "request body must be a JSON object");
+  return parsed;
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.writableEnded) return;
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(text),
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(text);
+}
+
+function sendZip(
+  res: ServerResponse,
+  status: number,
+  payload: { filename: string; buffer: Buffer },
+): void {
+  res.writeHead(status, {
+    "Content-Type": "application/zip",
+    "Content-Length": payload.buffer.length,
+    "Content-Disposition": `attachment; filename="${payload.filename.replace(/["\\]/g, "_")}"`,
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(payload.buffer);
+}
+
+function sendStatic(req: IncomingMessage, res: ServerResponse, pathname: string): boolean {
+  if (req.method !== "GET" && req.method !== "HEAD") return false;
+  const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const target = normalize(join(PUBLIC_DIR, ...relative.split("/")));
+  if (!target.startsWith(normalize(PUBLIC_DIR + sep)) || !existsSync(target) || !statSync(target).isFile()) return false;
+  const data = readFileSync(target);
+  res.writeHead(200, {
+    "Content-Type": MIME[extname(target).toLowerCase()] ?? "application/octet-stream",
+    "Content-Length": data.length,
+    "Cache-Control": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(req.method === "HEAD" ? undefined : data);
+  return true;
+}
+
+function actorFrom(req: IncomingMessage): string {
+  const header = req.headers["x-agenthub-user"];
+  if (typeof header === "string" && header.trim()) return header.trim().slice(0, 80);
+  return "local";
+}
+
+type RouteHandler = (
+  req: IncomingMessage,
+  res: ServerResponse,
+  match: RegExpExecArray,
+  actor: string,
+  hub: HubService,
+) => Promise<void> | void;
+
+interface Route {
+  method: string;
+  regex: RegExp;
+  handler: RouteHandler;
+}
+
+function buildRoutes(): Route[] {
+  const routes: Route[] = [];
+  const add = (method: string, regex: RegExp, handler: RouteHandler): void => {
+    routes.push({ method, regex, handler });
+  };
+
+  add("GET", /^\/health$/, (_req, res) => {
+    sendJson(res, 200, { status: "ok", name: "agenthub", version: "0.2.0" });
+  });
+
+  // ------------------------------------------------------------- imports
+  add("GET", /^\/api\/v1\/imports$/, (_req, res, _m, _a, hub) => {
+    sendJson(res, 200, { imports: hub.listImports(100) });
+  });
+  add("POST", /^\/api\/v1\/imports$/, async (req, res, _m, actor, hub) => {
+    const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
+    if (contentType.includes("application/json")) {
+      const body = await readJson(req, DEFAULT_MAX_JSON);
+      if (typeof body.sourcePath !== "string" || !body.sourcePath.trim()) {
+        throw new ServiceError(400, "sourcePath is required for directory imports; upload a zip with Content-Type: application/zip for uploads");
+      }
+      const format = typeof body.format === "string" ? (body.format as ImportFormat) : undefined;
+      const staged = await hub.previewImportDirectory(body.sourcePath.trim(), { format, actor });
+      sendJson(res, 201, staged);
+      return;
+    }
+    const buffer = await readBody(req, DEFAULT_MAX_UPLOAD);
+    if (buffer.length === 0) throw new ServiceError(400, "empty upload body");
+    const query = new URL(req.url ?? "/", "http://localhost").searchParams;
+    const filename = query.get("filename") ?? (typeof req.headers["x-filename"] === "string" ? req.headers["x-filename"] : undefined);
+    const formatParam = query.get("format");
+    const format = formatParam ? (formatParam as ImportFormat) : undefined;
+    const staged = await hub.previewImportZip(buffer, { filename: filename ?? undefined, format, actor });
+    sendJson(res, 201, staged);
+  });
+  add("GET", /^\/api\/v1\/imports\/([^/]+)$/, (_req, res, match, _a, hub) => {
+    sendJson(res, 200, hub.describeImport(decodeSegment(match[1])));
+  });
+  add("POST", /^\/api\/v1\/imports\/([^/]+)\/apply$/, async (req, res, match, actor, hub) => {
+    const body = await readJson(req);
+    const result = hub.applyImport(decodeSegment(match[1]), {
+      publish: body.publish === true,
+      replace: body.replace === true,
+      actor,
+    });
+    sendJson(res, 200, result);
+  });
+  add("POST", /^\/api\/v1\/imports\/([^/]+)\/discard$/, (_req, res, match, actor, hub) => {
+    sendJson(res, 200, { import: hub.discardImport(decodeSegment(match[1]), actor) });
+  });
+  add("DELETE", /^\/api\/v1\/imports\/([^/]+)$/, (_req, res, match, actor, hub) => {
+    sendJson(res, 200, { import: hub.discardImport(decodeSegment(match[1]), actor) });
+  });
+
+  // ------------------------------------------------------------ packages
+  add("GET", /^\/api\/v1\/packages$/, (req, res, _m, _a, hub) => {
+    const query = new URL(req.url ?? "/", "http://localhost").searchParams;
+    sendJson(res, 200, {
+      packages: hub.listPackages({
+        q: query.get("q") ?? undefined,
+        tag: query.get("tag") ?? undefined,
+        status: query.get("status") ?? undefined,
+      }),
+    });
+  });
+  add("GET", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/files\/(.+)$/, (req, res, match, _a, hub) => {
+    const name = decodeSegment(match[1]);
+    const version = decodeSegment(match[2]);
+    const filePath = match[3].split("/").map(decodeSegment).join("/");
+    sendJson(res, 200, hub.getVersionFile(name, version, filePath));
+  });
+  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/validate$/, (_req, res, match, actor, hub) => {
+    sendJson(res, 200, hub.validateVersion(decodeSegment(match[1]), decodeSegment(match[2]), actor));
+  });
+  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/publish$/, (_req, res, match, actor, hub) => {
+    sendJson(res, 200, { version: hub.publishVersion(decodeSegment(match[1]), decodeSegment(match[2]), actor) });
+  });
+  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/deprecate$/, (_req, res, match, actor, hub) => {
+    sendJson(res, 200, { version: hub.deprecateVersion(decodeSegment(match[1]), decodeSegment(match[2]), actor) });
+  });
+  add("GET", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/export$/, async (_req, res, match, actor, hub) => {
+    sendZip(res, 200, await hub.exportVersionZip(decodeSegment(match[1]), decodeSegment(match[2]), actor));
+  });
+  add("GET", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/fix-proposals$/, (_req, res, match, _a, hub) => {
+    sendJson(res, 200, { proposals: hub.listFixProposals(decodeSegment(match[1]), decodeSegment(match[2])) });
+  });
+  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/fix-proposals$/, async (req, res, match, actor, hub) => {
+    const body = await readJson(req);
+    const proposal = await hub.createFixProposal(
+      decodeSegment(match[1]),
+      decodeSegment(match[2]),
+      typeof body.connectionId === "string" ? body.connectionId : "",
+      actor,
+    );
+    sendJson(res, 201, proposal);
+  });
+  add("GET", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)$/, (_req, res, match, _a, hub) => {
+    sendJson(res, 200, hub.getVersionDetail(decodeSegment(match[1]), decodeSegment(match[2])));
+  });
+  add("GET", /^\/api\/v1\/packages\/([^/]+)$/, (_req, res, match, _a, hub) => {
+    sendJson(res, 200, hub.getPackage(decodeSegment(match[1])));
+  });
+  add("POST", /^\/api\/v1\/exports$/, async (req, res, _m, actor, hub) => {
+    const body = await readJson(req);
+    sendZip(res, 200, await hub.exportPackagesZip(Array.isArray(body.items) ? body.items : [], actor));
+  });
+
+  // --------------------------------------------------------- connections
+  add("GET", /^\/api\/v1\/connections$/, (_req, res, _m, _a, hub) => {
+    sendJson(res, 200, { connections: hub.listConnections() });
+  });
+  add("POST", /^\/api\/v1\/connections$/, async (req, res, _m, actor, hub) => {
+    const body = await readJson(req);
+    sendJson(res, 201, hub.createConnection(body, actor));
+  });
+  add("GET", /^\/api\/v1\/connections\/([^/]+)$/, (_req, res, match, _a, hub) => {
+    sendJson(res, 200, hub.getConnection(decodeSegment(match[1])));
+  });
+  add("PATCH", /^\/api\/v1\/connections\/([^/]+)$/, async (req, res, match, actor, hub) => {
+    const body = await readJson(req);
+    sendJson(res, 200, hub.updateConnection(decodeSegment(match[1]), body, actor));
+  });
+  add("DELETE", /^\/api\/v1\/connections\/([^/]+)$/, (_req, res, match, actor, hub) => {
+    hub.deleteConnection(decodeSegment(match[1]), actor);
+    sendJson(res, 200, { ok: true });
+  });
+  add("POST", /^\/api\/v1\/connections\/([^/]+)\/test$/, async (_req, res, match, actor, hub) => {
+    sendJson(res, 200, await hub.testConnection(decodeSegment(match[1]), actor));
+  });
+
+  // ---------------------------------------------------------------- runs
+  add("GET", /^\/api\/v1\/runs$/, (_req, res, _m, _a, hub) => {
+    sendJson(res, 200, { runs: hub.listRuns(100) });
+  });
+  add("POST", /^\/api\/v1\/runs$/, async (req, res, _m, actor, hub) => {
+    const body = await readJson(req);
+    const run = hub.createRun(body, actor);
+    sendJson(res, 202, { run, eventsUrl: `/api/v1/runs/${run.id}/events` });
+  });
+  add("GET", /^\/api\/v1\/runs\/([^/]+)\/events$/, (req, res, match, _a, hub) => {
+    const runId = decodeSegment(match[1]);
+    hub.getRun(runId);
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+      "X-Content-Type-Options": "nosniff",
+    });
+    let closed = false;
+    let lastSent = 0;
+    let subscribed = false;
+    const buffered: RunEventRow[] = [];
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let closeTimer: ReturnType<typeof setTimeout> | undefined;
+    const writeEvent = (row: RunEventRow): void => {
+      if (closed || res.writableEnded) return;
+      if (row.seq <= lastSent) return;
+      lastSent = row.seq;
+      res.write(`id: ${row.seq}\ndata: ${JSON.stringify(row)}\n\n`);
+    };
+    const cleanup = (): void => {
+      if (closed) return;
+      closed = true;
+      if (heartbeat) clearInterval(heartbeat);
+      if (closeTimer) clearTimeout(closeTimer);
+      unsubscribe();
+    };
+    const maybeClose = (): void => {
+      if (closed || res.writableEnded) return;
+      const current = hub.getRun(runId);
+      if (!terminalRunStatus(current.status)) return;
+      if (closeTimer) return;
+      closeTimer = setTimeout(() => {
+        if (!closed && !res.writableEnded) res.end();
+        cleanup();
+      }, 50);
+      closeTimer.unref?.();
+    };
+    const unsubscribe = hub.subscribeRun(runId, (row) => {
+      if (!subscribed) {
+        buffered.push(row);
+        return;
+      }
+      writeEvent(row);
+      maybeClose();
+    });
+    const existing = hub.listRunEvents(runId);
+    for (const row of existing) writeEvent(row);
+    buffered.sort((a, b) => a.seq - b.seq);
+    for (const row of buffered) writeEvent(row);
+    buffered.length = 0;
+    subscribed = true;
+    if (closed || res.writableEnded) return;
+    heartbeat = setInterval(() => {
+      if (!closed && !res.writableEnded) res.write(": ping\n\n");
+    }, 15_000);
+    heartbeat.unref?.();
+    req.on("close", cleanup);
+    res.on("close", cleanup);
+    maybeClose();
+  });
+  add("GET", /^\/api\/v1\/runs\/([^/]+)\/results$/, (_req, res, match, _a, hub) => {
+    sendJson(res, 200, { results: hub.listTestResults(decodeSegment(match[1])) });
+  });
+  add("GET", /^\/api\/v1\/runs\/([^/]+)$/, (_req, res, match, _a, hub) => {
+    sendJson(res, 200, { run: hub.getRun(decodeSegment(match[1])) });
+  });
+  add("POST", /^\/api\/v1\/runs\/([^/]+)\/cancel$/, (_req, res, match, actor, hub) => {
+    sendJson(res, 200, { run: hub.cancelRun(decodeSegment(match[1]), actor) });
+  });
+
+  // ---------------------------------------------------------- test suites
+  add("GET", /^\/api\/v1\/test-suites$/, (_req, res, _m, _a, hub) => {
+    sendJson(res, 200, { testSuites: hub.listTestSuites() });
+  });
+  add("POST", /^\/api\/v1\/test-suites$/, async (req, res, _m, actor, hub) => {
+    const body = await readJson(req);
+    sendJson(res, 201, hub.createTestSuite(body, actor));
+  });
+  add("GET", /^\/api\/v1\/test-suites\/([^/]+)$/, (_req, res, match, _a, hub) => {
+    sendJson(res, 200, hub.getTestSuite(decodeSegment(match[1])));
+  });
+  add("POST", /^\/api\/v1\/test-suites\/([^/]+)\/runs$/, async (req, res, match, actor, hub) => {
+    const body = await readJson(req);
+    const run = hub.createRun(
+      {
+        ...body,
+        purpose: "runtime-test",
+        testSuiteId: decodeSegment(match[1]),
+      },
+      actor,
+    );
+    sendJson(res, 202, { run, eventsUrl: `/api/v1/runs/${run.id}/events` });
+  });
+
+  // -------------------------------------------------------- fix proposals
+  add("GET", /^\/api\/v1\/fix-proposals\/([^/]+)$/, (_req, res, match, _a, hub) => {
+    sendJson(res, 200, hub.getFixProposal(decodeSegment(match[1])));
+  });
+  add("POST", /^\/api\/v1\/fix-proposals\/([^/]+)\/apply$/, async (req, res, match, actor, hub) => {
+    const body = await readJson(req);
+    sendJson(
+      res,
+      200,
+      hub.applyFixProposal(decodeSegment(match[1]), {
+        version: typeof body.version === "string" ? body.version : undefined,
+        publish: body.publish === true,
+        actor,
+      }),
+    );
+  });
+
+  // --------------------------------------------------------------- audit
+  add("GET", /^\/api\/v1\/audit$/, (req, res, _m, _a, hub) => {
+    const query = new URL(req.url ?? "/", "http://localhost").searchParams;
+    const limit = Math.min(500, Math.max(1, Number(query.get("limit") ?? 100) || 100));
+    sendJson(res, 200, { events: hub.listAudit(limit) });
+  });
+
+  return routes;
+}
+
+const ROUTES = buildRoutes();
+
+export async function startServer(options: HubServerOptions): Promise<RunningHubServer> {
+  const host = options.host ?? "127.0.0.1";
+  const port = options.port ?? 8791;
+  const envImportRoots = (process.env.AGENTHUB_IMPORT_ROOTS ?? "")
+    .split(",")
+    .map((root) => root.trim())
+    .filter(Boolean);
+  const hub = new HubService({
+    ...options,
+    ...(options.allowedImportRoots ? {} : { allowedImportRoots: envImportRoots }),
+  });
+  const apiToken = options.apiToken ?? process.env.AGENTHUB_API_TOKEN ?? "";
+
+  const server = createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      const pathname = url.pathname;
+      if (!pathname.startsWith("/api/")) {
+        if (pathname.startsWith("/api")) {
+          // /api/... without /v1 still goes through the routes below.
+        }
+        if (sendStatic(req, res, pathname)) return;
+      }
+      if (pathname !== "/health" && pathname.startsWith("/api/") && apiToken) {
+        const auth = req.headers.authorization ?? "";
+        if (auth !== `Bearer ${apiToken}`) {
+          sendJson(res, 401, { error: "unauthorized", code: "unauthorized" });
+          return;
+        }
+      }
+      const method = (req.method ?? "GET").toUpperCase();
+      for (const route of ROUTES) {
+        if (route.method !== method) continue;
+        const match = route.regex.exec(pathname);
+        if (!match) continue;
+        await route.handler(req, res, match, actorFrom(req), hub);
+        return;
+      }
+      if (pathname.startsWith("/api/")) {
+        sendJson(res, 404, { error: "not found", code: "not_found" });
+        return;
+      }
+      sendJson(res, 404, { error: "not found", code: "not_found" });
+    } catch (error) {
+      if (res.writableEnded) return;
+      if (error instanceof ServiceError) {
+        sendJson(res, error.status, {
+          error: error.message,
+          ...(error.code ? { code: error.code } : {}),
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        });
+        return;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      console.error("[agenthub] request failed:", message);
+      sendJson(res, 500, { error: "internal server error", detail: message });
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  const actualPort = typeof address === "object" && address ? address.port : port;
+
+  return {
+    server,
+    hub,
+    port: actualPort,
+    host,
+    url: `http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${actualPort}`,
+    close: async () => {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      });
+      hub.close();
+    },
+  };
+}
+
+export const __routesForTest = { ROUTES };
+void isRecord;

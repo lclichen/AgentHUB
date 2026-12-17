@@ -1,0 +1,1437 @@
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { join, relative, sep } from "node:path";
+import JSZip from "jszip";
+import { ServiceError } from "../errors.ts";
+import { ArtifactStore, draftDigest } from "../storage/artifacts.ts";
+import {
+  HubStore,
+  type AuditRow,
+  type ConnectionRow,
+  type FixProposalRow,
+  type ImportRow,
+  type PackageRow,
+  type RunEventRow,
+  type RunRow,
+  type TestResultRow,
+  type TestSuiteRow,
+  type VersionRow,
+} from "../storage/store.ts";
+import { SecretVault, secretHint } from "../vault/secrets.ts";
+import { FakeConnector } from "../connectors/fake.ts";
+import { PiWebConnector } from "../connectors/piweb.ts";
+import type {
+  AgentConnector,
+  ConnectorConfig,
+  ConnectorRunResult,
+  HubEvent,
+  RunPurpose,
+} from "../connectors/types.ts";
+import {
+  importDirectory,
+  importZipBuffer,
+  type ImportDirectoryOptions,
+  type ImportFormat,
+  type ImportResult,
+} from "../importer/index.ts";
+import { normalizeBundlePath } from "../importer/paths.ts";
+import { normalizeBundleName } from "../importer/normalize.ts";
+import { loadBundleFromDirectory, validateBundleDraft, type BundleValidationReport } from "../validators/bundle.ts";
+import { parseTestSpec, type TestSpec } from "../test-spec.ts";
+import { runTestSuite, type TestCaseResult, type TestSuiteResult } from "../tests/runner.ts";
+import { writeBundleDraft } from "../importer/write.ts";
+
+export interface HubServiceOptions {
+  dataDir: string;
+  masterKey?: string;
+  /** Restrict HTTP directory imports to roots below these directories. Empty = reject all directory paths. */
+  allowedImportRoots?: string[];
+  connectorFactory?: (config: ConnectorConfig) => AgentConnector;
+  allowFakeConnector?: boolean;
+}
+
+export interface ConnectionInput {
+  name?: unknown;
+  kind?: unknown;
+  baseUrl?: unknown;
+  apiKey?: unknown;
+  clearApiKey?: unknown;
+  defaultProjectId?: unknown;
+  defaultMode?: unknown;
+  purposes?: unknown;
+  limits?: unknown;
+  enabled?: unknown;
+}
+
+const CONNECTION_PURPOSES = new Set(["assistant", "validate", "fix", "runtime-test", "invoke"]);
+const RUN_PURPOSES = new Set<RunPurpose>(["invoke", "assistant", "runtime-test", "fix"]);
+
+const JSON_CLIP = 200_000;
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isInside(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel === "" || (!rel.startsWith("..") && !rel.startsWith(sep) && !rel.includes(`..${sep}`));
+}
+
+function normalizeBaseUrl(raw: unknown): string {
+  if (typeof raw !== "string" || !raw.trim()) throw new ServiceError(400, "baseUrl is required");
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new ServiceError(400, "baseUrl must be a valid URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new ServiceError(400, "baseUrl must use http or https");
+  if (parsed.username || parsed.password) throw new ServiceError(400, "baseUrl must not contain credentials");
+  if (parsed.search || parsed.hash) throw new ServiceError(400, "baseUrl must not contain query or hash");
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+}
+
+function normalizePurposes(raw: unknown, fallback = ["invoke", "assistant", "runtime-test", "fix", "validate"]): string[] {
+  if (raw === undefined) return fallback;
+  if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string" || !CONNECTION_PURPOSES.has(item))) {
+    throw new ServiceError(400, `purposes must be an array of: ${[...CONNECTION_PURPOSES].join(", ")}`);
+  }
+  return [...new Set(raw as string[])];
+}
+
+function normalizeLimits(raw: unknown, existing: Record<string, unknown> = {}): Record<string, unknown> {
+  if (raw === undefined) return existing;
+  if (!isRecord(raw)) throw new ServiceError(400, "limits must be an object");
+  const next: Record<string, unknown> = { ...existing, ...raw };
+  if (next.timeoutMs !== undefined && (typeof next.timeoutMs !== "number" || next.timeoutMs < 1000 || next.timeoutMs > 3_600_000)) {
+    throw new ServiceError(400, "limits.timeoutMs must be a number between 1000 and 3600000");
+  }
+  if (
+    next.maxConcurrentRuns !== undefined &&
+    (typeof next.maxConcurrentRuns !== "number" || !Number.isInteger(next.maxConcurrentRuns) || next.maxConcurrentRuns < 1)
+  ) {
+    throw new ServiceError(400, "limits.maxConcurrentRuns must be a positive integer");
+  }
+  return next;
+}
+
+function bumpPatch(version: string): string | null {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(version.trim());
+  if (!match) return null;
+  return `${match[1]}.${match[2]}.${Number(match[3]) + 1}`;
+}
+
+function versionRank(version: string): number[] {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : [-1, -1, -1];
+}
+
+function compareVersions(a: string, b: string): number {
+  const ra = versionRank(a);
+  const rb = versionRank(b);
+  for (let index = 0; index < 3; index += 1) {
+    if (ra[index] !== rb[index]) return ra[index] < rb[index] ? -1 : 1;
+  }
+  if (ra[0] === -1) return a.localeCompare(b);
+  return 0;
+}
+
+function latestVersion(rows: VersionRow[]): VersionRow | null {
+  if (rows.length === 0) return null;
+  const published = rows.filter((row) => row.status === "published");
+  const pool = published.length > 0 ? published : rows;
+  return [...pool].sort((a, b) => compareVersions(a.version, b.version))[0] ?? null;
+}
+
+function textOf(content: string | Uint8Array): string {
+  return typeof content === "string" ? content : Buffer.from(content).toString("utf8");
+}
+
+function isProbablyText(buffer: Buffer): boolean {
+  const sample = buffer.subarray(0, Math.min(buffer.length, 4096));
+  return !sample.includes(0);
+}
+
+function clip(text: string, max = 20_000): string {
+  return text.length > max ? `${text.slice(0, max)}\n…[truncated ${text.length - max} chars]` : text;
+}
+
+function extractJsonObject(text: string): unknown {
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  const candidate = (fenced ? fenced[1] : text).trim();
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    const start = candidate.indexOf("{");
+    const end = candidate.lastIndexOf("}");
+    if (start >= 0 && end > start) return JSON.parse(candidate.slice(start, end + 1));
+    throw new Error("no JSON object found in agent response");
+  }
+}
+
+function badRequest(message: string, details?: unknown): ServiceError {
+  return new ServiceError(400, message, { code: "bad_request", ...(details !== undefined ? { details } : {}) });
+}
+
+export class HubService {
+  readonly dataDir: string;
+  readonly store: HubStore;
+  readonly artifacts: ArtifactStore;
+  readonly stagingRoot: string;
+  private readonly vault: SecretVault | null;
+  private readonly allowedImportRoots: string[];
+  private readonly connectorFactory: (config: ConnectorConfig) => AgentConnector;
+  private readonly runEmitters = new Map<string, EventEmitter>();
+  private readonly activeControllers = new Map<string, AbortController>();
+  private readonly runCompletions = new Map<string, Promise<void>>();
+
+  constructor(options: HubServiceOptions) {
+    this.dataDir = options.dataDir;
+    this.fakeAllowed = Boolean(options.allowFakeConnector);
+    mkdirSync(this.dataDir, { recursive: true });
+    this.stagingRoot = join(this.dataDir, "staging");
+    mkdirSync(this.stagingRoot, { recursive: true });
+    this.store = new HubStore(join(this.dataDir, "agenthub.db"));
+    this.artifacts = new ArtifactStore(this.dataDir);
+    const masterKey = options.masterKey ?? process.env.AGENTHUB_MASTER_KEY ?? "";
+    this.vault = masterKey ? new SecretVault(masterKey) : null;
+    this.allowedImportRoots = (options.allowedImportRoots ?? []).map((root) => {
+      try {
+        return realpathSync(root);
+      } catch {
+        return root;
+      }
+    });
+    this.connectorFactory =
+      options.connectorFactory ??
+      ((config) => {
+        if (config.kind === "pi-web") return new PiWebConnector(config);
+        if (config.kind === "fake" && options.allowFakeConnector) return new FakeConnector({ config });
+        throw new ServiceError(400, `unsupported connector kind: ${config.kind}`);
+      });
+  }
+
+  close(): void {
+    for (const controller of this.activeControllers.values()) controller.abort();
+    this.activeControllers.clear();
+    this.store.close();
+  }
+
+  // ------------------------------------------------------------ import
+
+  private assertLocalImportAllowed(sourcePath: string): string {
+    let real: string;
+    try {
+      real = realpathSync(sourcePath);
+    } catch {
+      throw new ServiceError(400, `source path does not exist: ${sourcePath}`);
+    }
+    if (this.allowedImportRoots.length === 0) {
+      throw new ServiceError(403, "local directory imports are disabled; upload a zip archive instead", {
+        code: "local_import_disabled",
+      });
+    }
+    if (!this.allowedImportRoots.some((root) => isInside(root, real))) {
+      throw new ServiceError(403, "source path is outside the allowed import roots", { code: "import_path_denied" });
+    }
+    return real;
+  }
+
+  private stageImportResult(
+    result: ImportResult,
+    meta: { filename?: string; sourcePath?: string; format?: ImportFormat },
+    actor: string,
+  ): { import: ImportRow; validation: BundleValidationReport; stagedDir: string } {
+    const digest = draftDigest(result.draft);
+    const stagingId = globalThis.crypto.randomUUID();
+    const stagedDir = join(this.stagingRoot, stagingId);
+    writeBundleDraft(result.draft, stagedDir, { force: true });
+    const validation = validateBundleDraft(result.draft);
+    const row = this.store.createImport({
+      format: meta.format ?? result.report.detectedFormat,
+      filename: meta.filename ?? null,
+      sourcePath: meta.sourcePath ?? null,
+      sourceDigest: result.report.source.digest ?? null,
+      digest,
+      packageName: result.draft.package.name,
+      packageVersion: result.draft.package.version,
+      report: result.report as unknown as Record<string, unknown>,
+      stagedRef: stagingId,
+      status: "previewed",
+      actor,
+    });
+    this.store.recordAudit({
+      actor,
+      action: "import.previewed",
+      targetType: "import",
+      targetId: row.id,
+      detail: { format: row.format, package: `${row.packageName}@${row.packageVersion}`, digest },
+    });
+    return { import: row, validation, stagedDir };
+  }
+
+  async previewImportZip(buffer: Uint8Array, options: { filename?: string; format?: ImportFormat; actor?: string } = {}): Promise<{
+    import: ImportRow;
+    validation: BundleValidationReport;
+  }> {
+    const actor = options.actor ?? "local";
+    try {
+      const result = await importZipBuffer(buffer, { filename: options.filename, format: options.format });
+      const staged = this.stageImportResult(result, { filename: options.filename, format: options.format }, actor);
+      return { import: staged.import, validation: staged.validation };
+    } catch (error) {
+      if (error instanceof ServiceError) throw error;
+      throw new ServiceError(400, `import failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async previewImportDirectory(sourcePath: string, options: { format?: ImportFormat; actor?: string } = {}): Promise<{
+    import: ImportRow;
+    validation: BundleValidationReport;
+  }> {
+    const real = this.assertLocalImportAllowed(sourcePath);
+    const actor = options.actor ?? "local";
+    try {
+      const result = importDirectory(real, { format: options.format });
+      const staged = this.stageImportResult(result, { sourcePath: real, format: options.format }, actor);
+      return { import: staged.import, validation: staged.validation };
+    } catch (error) {
+      if (error instanceof ServiceError) throw error;
+      throw new ServiceError(400, `import failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  getImport(id: string): ImportRow {
+    const row = this.store.getImport(id);
+    if (!row) throw new ServiceError(404, "import not found");
+    return row;
+  }
+
+  describeImport(id: string): { import: ImportRow; validation?: BundleValidationReport } {
+    const row = this.store.getImport(id);
+    if (!row) throw new ServiceError(404, "import not found");
+    let validation: BundleValidationReport | undefined;
+    if (row.stagedRef) {
+      const stagedDir = join(this.stagingRoot, row.stagedRef);
+      if (existsSync(stagedDir)) {
+        const loaded = loadBundleFromDirectory(stagedDir);
+        if (loaded.draft) validation = validateBundleDraft(loaded.draft);
+      }
+    }
+    return { import: row, ...(validation ? { validation } : {}) };
+  }
+
+  listImports(limit = 100): ImportRow[] {
+    return this.store.listImports(limit);
+  }
+
+  discardImport(id: string, actor = "local"): ImportRow {
+    const row = this.store.getImport(id);
+    if (!row) throw new ServiceError(404, "import not found");
+    if (row.status === "applied") throw new ServiceError(409, "cannot discard an applied import");
+    if (row.stagedRef) {
+      const stagedDir = join(this.stagingRoot, row.stagedRef);
+      if (existsSync(stagedDir)) rmSync(stagedDir, { recursive: true, force: true });
+    }
+    const updated = this.store.updateImport(id, { status: "discarded" });
+    this.store.recordAudit({ actor, action: "import.discarded", targetType: "import", targetId: id });
+    return updated!;
+  }
+
+  applyImport(id: string, options: { publish?: boolean; replace?: boolean; actor?: string } = {}): {
+    import: ImportRow;
+    version: VersionRow;
+    validation: BundleValidationReport;
+  } {
+    const actor = options.actor ?? "local";
+    const row = this.store.getImport(id);
+    if (!row) throw new ServiceError(404, "import not found");
+    if (row.status === "discarded") throw new ServiceError(409, "import was discarded");
+    if (!row.stagedRef) throw new ServiceError(409, "import has no staged bundle");
+    const stagedDir = join(this.stagingRoot, row.stagedRef);
+    if (!existsSync(stagedDir)) {
+      if (row.status === "applied" && row.packageName && row.packageVersion) {
+        const existing = this.store.getVersion(row.packageName, row.packageVersion);
+        if (existing) {
+          return { import: row, version: existing, validation: validateBundleDraft(this.artifacts.loadDraft(existing.artifactRef)) };
+        }
+      }
+      throw new ServiceError(409, "staged bundle is no longer available; re-import the source");
+    }
+    const loaded = loadBundleFromDirectory(stagedDir);
+    if (!loaded.draft || loaded.issues.some((issue) => issue.severity === "error" && issue.code === "bundle-declaration-invalid")) {
+      throw new ServiceError(422, "staged bundle is unreadable", { code: "import_unreadable", details: loaded.issues });
+    }
+    const validation = validateBundleDraft(loaded.draft);
+    if (!validation.ok) {
+      throw new ServiceError(422, "bundle validation failed; fix errors before applying", {
+        code: "validation_failed",
+        details: validation,
+      });
+    }
+    const digest = draftDigest(loaded.draft);
+    if (row.digest && row.digest !== digest) {
+      throw new ServiceError(409, "staged bundle changed since preview; re-import", { code: "staging_digest_mismatch" });
+    }
+    const pkg = loaded.draft.package;
+    if (!pkg.name || !pkg.version || !pkg.title) throw new ServiceError(422, "bundle declaration is incomplete");
+    const existing = this.store.getVersion(pkg.name, pkg.version);
+    if (existing && existing.digest !== digest && !options.replace) {
+      throw new ServiceError(409, `version ${pkg.name}@${pkg.version} already exists with a different digest; pass replace=true to overwrite`, {
+        code: "version_exists",
+        details: { existingDigest: existing.digest },
+      });
+    }
+    const artifact = this.artifacts.writeDraft(loaded.draft);
+    const status: VersionRow["status"] = options.publish ? "published" : existing?.status ?? "draft";
+    const now = nowIso();
+    const version = this.store.saveVersion({
+      ...(existing ? { id: existing.id } : {}),
+      packageName: pkg.name,
+      version: pkg.version,
+      channel: pkg.channel ?? "stable",
+      title: pkg.title,
+      description: pkg.description ?? null,
+      manifest: pkg as unknown as Record<string, unknown>,
+      source: pkg.source ? (pkg.source as unknown as Record<string, unknown>) : null,
+      digest: artifact.digest,
+      artifactRef: artifact.digest,
+      status,
+      report: row.report,
+      createdAt: existing?.createdAt ?? now,
+      publishedAt: status === "published" ? existing?.publishedAt ?? now : existing?.publishedAt ?? null,
+    });
+    this.store.upsertPackage(pkg.name, pkg.title, pkg.description ?? null);
+    const updatedImport = this.store.updateImport(id, {
+      status: "applied",
+      appliedAt: now,
+      digest: artifact.digest,
+      packageName: pkg.name,
+      packageVersion: pkg.version,
+    })!;
+    rmSync(stagedDir, { recursive: true, force: true });
+    this.store.recordAudit({
+      actor,
+      action: "import.applied",
+      targetType: "package",
+      targetId: `${pkg.name}@${pkg.version}`,
+      detail: { importId: id, digest: artifact.digest, status, replaced: Boolean(existing) },
+    });
+    return { import: updatedImport, version, validation };
+  }
+
+  // ----------------------------------------------------------- packages
+
+  listPackages(query: { q?: string; tag?: string; status?: string } = {}): Array<Record<string, unknown>> {
+    const q = query.q?.trim().toLowerCase();
+    const all = this.store.listAllVersions();
+    const result: Array<Record<string, unknown>> = [];
+    for (const pkg of this.store.listPackages()) {
+      const versions = all.filter((row) => row.packageName.toLowerCase() === pkg.name.toLowerCase());
+      const filtered = query.status ? versions.filter((row) => row.status === query.status) : versions;
+      if (filtered.length === 0) continue;
+      const tags = new Set<string>();
+      for (const version of versions) {
+        const manifestTags = version.manifest.tags;
+        if (Array.isArray(manifestTags)) for (const tag of manifestTags) if (typeof tag === "string") tags.add(tag);
+      }
+      if (query.tag && !tags.has(query.tag)) continue;
+      const latest = latestVersion(filtered);
+      const haystack = `${pkg.name} ${pkg.title} ${pkg.description ?? ""} ${[...tags].join(" ")}`.toLowerCase();
+      if (q && !haystack.includes(q)) continue;
+      result.push({
+        name: pkg.name,
+        title: latest?.title ?? pkg.title,
+        description: latest?.description ?? pkg.description,
+        createdAt: pkg.createdAt,
+        updatedAt: pkg.updatedAt,
+        tags: [...tags].sort(),
+        latestVersion: latest?.version ?? null,
+        latestStatus: latest?.status ?? null,
+        versionCount: versions.length,
+        versions: filtered
+          .slice()
+          .sort((a, b) => compareVersions(a.version, b.version))
+          .map((row) => ({
+            version: row.version,
+            status: row.status,
+            digest: row.digest,
+            createdAt: row.createdAt,
+            publishedAt: row.publishedAt,
+          })),
+      });
+    }
+    return result;
+  }
+
+  getPackage(name: string): { package: PackageRow; versions: VersionRow[] } {
+    const pkg = this.store.getPackage(name);
+    const versions = this.store.listVersions(name);
+    if (!pkg && versions.length === 0) throw new ServiceError(404, `package not found: ${name}`);
+    const first = versions[0];
+    const pkgRow: PackageRow = pkg ?? {
+      name: first?.packageName ?? name,
+      title: first?.title ?? name,
+      description: first?.description ?? null,
+      createdAt: first?.createdAt ?? nowIso(),
+      updatedAt: first?.createdAt ?? nowIso(),
+    };
+    return {
+      package: pkgRow,
+      versions: versions.slice().sort((a, b) => compareVersions(a.version, b.version)),
+    };
+  }
+
+  private requireVersion(name: string, version: string): VersionRow {
+    const row = this.store.getVersion(name, version);
+    if (!row) throw new ServiceError(404, `package version not found: ${name}@${version}`);
+    return row;
+  }
+
+  getVersionDetail(name: string, version: string): {
+    version: VersionRow;
+    files: string[];
+    validation: BundleValidationReport;
+  } {
+    const row = this.requireVersion(name, version);
+    const draft = this.artifacts.loadDraft(row.artifactRef);
+    return {
+      version: row,
+      files: this.artifacts.listFiles(row.artifactRef),
+      validation: validateBundleDraft(draft),
+    };
+  }
+
+  validateVersion(name: string, version: string, actor = "local"): BundleValidationReport {
+    const row = this.requireVersion(name, version);
+    const report = validateBundleDraft(this.artifacts.loadDraft(row.artifactRef));
+    this.store.recordAudit({
+      actor,
+      action: "validation.run",
+      targetType: "package",
+      targetId: `${name}@${version}`,
+      outcome: report.ok ? "success" : "failure",
+      detail: { errors: report.summary.errors, warnings: report.summary.warnings },
+    });
+    return report;
+  }
+
+  getVersionFile(name: string, version: string, relativePath: string): { path: string; size: number; content?: string; base64?: string } {
+    const row = this.requireVersion(name, version);
+    let file: { path: string; content: Buffer };
+    try {
+      file = this.artifacts.readFile(row.artifactRef, relativePath);
+    } catch (error) {
+      throw new ServiceError(404, error instanceof Error ? error.message : String(error));
+    }
+    if (file.content.length > 2 * 1024 * 1024) throw new ServiceError(413, "file is too large for inline preview (>2MB)");
+    if (isProbablyText(file.content)) {
+      return { path: file.path, size: file.content.length, content: file.content.toString("utf8") };
+    }
+    return { path: file.path, size: file.content.length, base64: file.content.toString("base64") };
+  }
+
+  publishVersion(name: string, version: string, actor = "local"): VersionRow {
+    const row = this.requireVersion(name, version);
+    const validation = validateBundleDraft(this.artifacts.loadDraft(row.artifactRef));
+    if (!validation.ok) {
+      throw new ServiceError(422, "bundle validation failed; cannot publish", { code: "validation_failed", details: validation });
+    }
+    const updated = this.store.updateVersionStatus(name, version, "published")!;
+    this.store.recordAudit({ actor, action: "package.published", targetType: "package", targetId: `${name}@${version}` });
+    return updated;
+  }
+
+  deprecateVersion(name: string, version: string, actor = "local"): VersionRow {
+    this.requireVersion(name, version);
+    const updated = this.store.updateVersionStatus(name, version, "deprecated")!;
+    this.store.recordAudit({ actor, action: "package.deprecated", targetType: "package", targetId: `${name}@${version}` });
+    return updated;
+  }
+
+  async exportVersionZip(name: string, version: string, actor = "local"): Promise<{ filename: string; buffer: Buffer }> {
+    const row = this.requireVersion(name, version);
+    const buffer = await this.artifacts.zip(row.artifactRef);
+    this.store.recordAudit({ actor, action: "package.exported", targetType: "package", targetId: `${name}@${version}` });
+    return { filename: `${name}-${version}.zip`, buffer };
+  }
+
+  async exportPackagesZip(items: Array<{ name?: unknown; version?: unknown }>, actor = "local"): Promise<{ filename: string; buffer: Buffer }> {
+    if (!Array.isArray(items) || items.length === 0) throw badRequest("items must be a non-empty array of { name, version? }");
+    const resolved: Array<{ name: string; version: VersionRow }> = [];
+    for (const item of items) {
+      if (!isRecord(item) || typeof item.name !== "string" || !item.name.trim()) throw badRequest("each export item needs a package name");
+      const name = item.name.trim();
+      let versionRow: VersionRow | null = null;
+      if (typeof item.version === "string" && item.version.trim()) {
+        versionRow = this.store.getVersion(name, item.version.trim());
+        if (!versionRow) throw new ServiceError(404, `package version not found: ${name}@${item.version}`);
+      } else {
+        versionRow = latestVersion(this.store.listVersions(name));
+        if (!versionRow) throw new ServiceError(404, `package not found: ${name}`);
+      }
+      resolved.push({ name: versionRow.packageName, version: versionRow });
+    }
+    const zip = new JSZip();
+    const fixedDate = new Date("2020-01-01T00:00:00Z");
+    const manifest: Array<Record<string, unknown>> = [];
+    for (const { name, version } of resolved) {
+      const draft = this.artifacts.loadDraft(version.artifactRef);
+      zip.file(`${name}/${version.version}/.pi/bundle.json`, `${JSON.stringify(draft.package, null, 2)}\n`, { date: fixedDate });
+      for (const file of draft.files) {
+        const safe = normalizeBundlePath(file.path);
+        if (safe === ".pi/bundle.json") continue;
+        zip.file(`${name}/${version.version}/${safe}`, typeof file.content === "string" ? Buffer.from(file.content, "utf8") : Buffer.from(file.content), {
+          date: fixedDate,
+        });
+      }
+      manifest.push({
+        name,
+        version: version.version,
+        title: version.title,
+        description: version.description,
+        digest: version.digest,
+        status: version.status,
+        source: version.source,
+      });
+    }
+    zip.file(
+      "release.json",
+      `${JSON.stringify({ schemaVersion: 1, generatedAt: nowIso(), packages: manifest }, null, 2)}\n`,
+      { date: fixedDate },
+    );
+    const buffer = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE", compressionOptions: { level: 6 } });
+    this.store.recordAudit({
+      actor,
+      action: "packages.exported",
+      targetType: "export",
+      detail: { packages: manifest.map((item) => `${item.name}@${item.version}`) },
+    });
+    return { filename: `agenthub-export-${new Date().toISOString().slice(0, 10)}.zip`, buffer };
+  }
+
+  // -------------------------------------------------------- connections
+
+  private requireVault(): SecretVault {
+    if (!this.vault) {
+      throw new ServiceError(400, "AGENTHUB_MASTER_KEY is not configured; cannot store connection API keys", {
+        code: "master_key_missing",
+      });
+    }
+    return this.vault;
+  }
+
+  private connectionView(row: ConnectionRow): Record<string, unknown> {
+    let hasKey = false;
+    let keyHint: string | undefined;
+    if (row.secretRef) {
+      const ciphertext = this.store.getSecret(row.secretRef);
+      hasKey = Boolean(ciphertext);
+      if (ciphertext && this.vault) {
+        try {
+          keyHint = secretHint(this.vault.decrypt(ciphertext));
+        } catch {
+          hasKey = false;
+        }
+      }
+    }
+    return {
+      id: row.id,
+      name: row.name,
+      kind: row.kind,
+      baseUrl: row.baseUrl,
+      hasKey,
+      ...(keyHint ? { keyHint } : {}),
+      defaultProjectId: row.defaultProjectId,
+      defaultMode: row.defaultMode,
+      purposes: row.purposes,
+      limits: row.limits,
+      enabled: row.enabled,
+      lastHealth: row.lastHealth,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  private validateConnectionKind(kind: unknown): string {
+    const value = kind === undefined ? "pi-web" : kind;
+    if (value === "pi-web") return "pi-web";
+    if (value === "fake" && this.connectorFactory !== undefined && this.allowFakeLookup()) return "fake";
+    throw new ServiceError(400, `unsupported connection kind: ${String(value)}`);
+  }
+
+  private fakeAllowed = false;
+  private allowFakeLookup(): boolean {
+    return this.fakeAllowed;
+  }
+
+  setAllowFake(on: boolean): void {
+    this.fakeAllowed = on;
+  }
+
+  private requireConnection(view: { id: string } | null, id: string): ConnectionRow {
+    if (!view) throw new ServiceError(404, `connection not found: ${id}`);
+    return this.store.getConnection(id)!;
+  }
+
+  listConnections(): Array<Record<string, unknown>> {
+    return this.store.listConnections().map((row) => this.connectionView(row));
+  }
+
+  getConnection(id: string): Record<string, unknown> {
+    const row = this.store.getConnection(id);
+    if (!row) throw new ServiceError(404, `connection not found: ${id}`);
+    return this.connectionView(row);
+  }
+
+  createConnection(input: ConnectionInput, actor = "local"): Record<string, unknown> {
+    if (!isRecord(input)) throw badRequest("connection body must be an object");
+    if (typeof input.name !== "string" || !input.name.trim()) throw badRequest("name is required");
+    const kind = this.validateConnectionKind(input.kind);
+    const baseUrl = normalizeBaseUrl(input.baseUrl);
+    const purposes = normalizePurposes(input.purposes);
+    const limits = normalizeLimits(input.limits);
+    const enabled = input.enabled === undefined ? true : Boolean(input.enabled);
+    const defaultProjectId =
+      input.defaultProjectId === undefined || input.defaultProjectId === null
+        ? null
+        : typeof input.defaultProjectId === "string"
+          ? input.defaultProjectId.trim() || null
+          : (() => {
+              throw badRequest("defaultProjectId must be a string");
+            })();
+    const defaultMode =
+      input.defaultMode === undefined || input.defaultMode === null
+        ? null
+        : typeof input.defaultMode === "string"
+          ? input.defaultMode.trim() || null
+          : (() => {
+              throw badRequest("defaultMode must be a string");
+            })();
+    let secretRef: string | null = null;
+    let encrypted: string | null = null;
+    if (typeof input.apiKey === "string" && input.apiKey.trim()) {
+      const vault = this.requireVault();
+      encrypted = vault.encrypt(input.apiKey.trim());
+    } else if (input.apiKey !== undefined && input.apiKey !== null && typeof input.apiKey !== "string") {
+      throw badRequest("apiKey must be a string");
+    }
+    const id = globalThis.crypto.randomUUID();
+    if (encrypted) {
+      secretRef = `conn:${id}`;
+      this.store.putSecret(secretRef, encrypted);
+    }
+    const row = this.store.createConnection({
+      id,
+      name: input.name.trim(),
+      kind,
+      baseUrl,
+      secretRef,
+      defaultProjectId,
+      defaultMode,
+      purposes,
+      limits,
+      enabled,
+      lastHealth: null,
+    });
+    this.store.recordAudit({
+      actor,
+      action: "connection.created",
+      targetType: "connection",
+      targetId: id,
+      detail: { kind, baseUrl, hasKey: Boolean(secretRef), purposes },
+    });
+    return this.connectionView(row);
+  }
+
+  updateConnection(id: string, input: ConnectionInput, actor = "local"): Record<string, unknown> {
+    const existing = this.store.getConnection(id);
+    if (!existing) throw new ServiceError(404, `connection not found: ${id}`);
+    if (!isRecord(input)) throw badRequest("connection body must be an object");
+    const patch: Partial<Omit<ConnectionRow, "id" | "createdAt" | "updatedAt">> = {};
+    if (input.name !== undefined) {
+      if (typeof input.name !== "string" || !input.name.trim()) throw badRequest("name must be a non-empty string");
+      patch.name = input.name.trim();
+    }
+    if (input.kind !== undefined) patch.kind = this.validateConnectionKind(input.kind);
+    if (input.baseUrl !== undefined) patch.baseUrl = normalizeBaseUrl(input.baseUrl);
+    if (input.defaultProjectId !== undefined) {
+      if (input.defaultProjectId !== null && typeof input.defaultProjectId !== "string") throw badRequest("defaultProjectId must be a string or null");
+      patch.defaultProjectId = typeof input.defaultProjectId === "string" ? input.defaultProjectId.trim() || null : null;
+    }
+    if (input.defaultMode !== undefined) {
+      if (input.defaultMode !== null && typeof input.defaultMode !== "string") throw badRequest("defaultMode must be a string or null");
+      patch.defaultMode = typeof input.defaultMode === "string" ? input.defaultMode.trim() || null : null;
+    }
+    if (input.purposes !== undefined) patch.purposes = normalizePurposes(input.purposes);
+    if (input.limits !== undefined) patch.limits = normalizeLimits(input.limits, existing.limits);
+    if (input.enabled !== undefined) patch.enabled = Boolean(input.enabled);
+
+    if (input.clearApiKey === true) {
+      if (existing.secretRef) this.store.deleteSecret(existing.secretRef);
+      patch.secretRef = null;
+    } else if (typeof input.apiKey === "string" && input.apiKey.trim()) {
+      const vault = this.requireVault();
+      const ref = existing.secretRef ?? `conn:${id}`;
+      this.store.putSecret(ref, vault.encrypt(input.apiKey.trim()));
+      patch.secretRef = ref;
+    }
+    const updated = this.store.updateConnection(id, patch)!;
+    this.store.recordAudit({
+      actor,
+      action: input.apiKey !== undefined || input.clearApiKey === true ? "connection.secret_updated" : "connection.updated",
+      targetType: "connection",
+      targetId: id,
+      detail: { hasKey: Boolean(updated.secretRef), fields: Object.keys(patch) },
+    });
+    return this.connectionView(updated);
+  }
+
+  deleteConnection(id: string, actor = "local"): void {
+    const row = this.store.getConnection(id);
+    if (!row) throw new ServiceError(404, `connection not found: ${id}`);
+    if (row.secretRef) this.store.deleteSecret(row.secretRef);
+    this.store.deleteConnection(id);
+    this.store.recordAudit({ actor, action: "connection.deleted", targetType: "connection", targetId: id });
+  }
+
+  private decryptConnectionKey(row: ConnectionRow): string {
+    if (!row.secretRef) return "";
+    const ciphertext = this.store.getSecret(row.secretRef);
+    if (!ciphertext) return "";
+    if (!this.vault) throw new ServiceError(500, "secret vault is not configured");
+    try {
+      return this.vault.decrypt(ciphertext);
+    } catch {
+      throw new ServiceError(500, "failed to decrypt connection API key");
+    }
+  }
+
+  private connectorConfigFor(row: ConnectionRow): ConnectorConfig {
+    return {
+      id: row.id,
+      kind: row.kind,
+      baseUrl: row.baseUrl,
+      apiKey: this.decryptConnectionKey(row),
+      defaultProjectId: row.defaultProjectId,
+      defaultMode: row.defaultMode,
+      limits: row.limits,
+    };
+  }
+
+  private connectorFor(row: ConnectionRow): AgentConnector {
+    const config = this.connectorConfigFor(row);
+    return this.connectorFactory(config);
+  }
+
+  async testConnection(id: string, actor = "local"): Promise<Record<string, unknown>> {
+    const row = this.createOrGetConnectionRow(id);
+    let health: Record<string, unknown>;
+    try {
+      const connector = this.connectorFor(row);
+      health = (await connector.testConnection()) as unknown as Record<string, unknown>;
+    } catch (error) {
+      health = {
+        ok: false,
+        checkedAt: nowIso(),
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    this.store.updateConnection(id, { lastHealth: health });
+    this.store.recordAudit({
+      actor,
+      action: "connection.tested",
+      targetType: "connection",
+      targetId: id,
+      outcome: health.ok === true ? "success" : "failure",
+      detail: { ok: health.ok === true, error: health.error },
+    });
+    return health;
+  }
+
+  private createOrGetConnectionRow(id: string): ConnectionRow {
+    const row = this.store.getConnection(id);
+    if (!row) throw new ServiceError(404, `connection not found: ${id}`);
+    return row;
+  }
+
+  // --------------------------------------------------------------- runs
+
+  private LAST_SEEN_RUNS = 1000;
+
+  private emitRunEvent(runId: string, type: string, payload: Record<string, unknown>): RunEventRow {
+    const row = this.store.appendRunEvent(runId, type, payload);
+    this.runEmitters.get(runId)?.emit("event", row);
+    return row;
+  }
+
+  subscribeRun(runId: string, listener: (event: RunEventRow) => void): () => void {
+    let emitter = this.runEmitters.get(runId);
+    if (!emitter) {
+      emitter = new EventEmitter();
+      this.runEmitters.set(runId, emitter);
+    }
+    emitter.on("event", listener);
+    return () => {
+      emitter?.off("event", listener);
+      if (emitter && emitter.listenerCount("event") === 0) this.runEmitters.delete(runId);
+    };
+  }
+
+  listRuns(limit = 100): RunRow[] {
+    return this.store.listRuns(limit);
+  }
+
+  getRun(id: string): RunRow {
+    const row = this.store.getRun(id);
+    if (!row) throw new ServiceError(404, `run not found: ${id}`);
+    return row;
+  }
+
+  listRunEvents(id: string, afterSeq = 0): RunEventRow[] {
+    this.getRun(id);
+    return this.store.listRunEvents(id, afterSeq);
+  }
+
+  async waitForRun(id: string, timeoutMs = 60_000): Promise<RunRow> {
+    const completion = this.runCompletions.get(id);
+    if (completion) {
+      await Promise.race([
+        completion,
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    }
+    return this.getRun(id);
+  }
+
+  private packageContextFor(input: Record<string, unknown>): { context: string; packageInfo?: { name: string; version: string } } {
+    const pkgInput = input.package;
+    if (!isRecord(pkgInput) || typeof pkgInput.name !== "string" || !pkgInput.name.trim()) return { context: "" };
+    const name = pkgInput.name.trim();
+    const requested = typeof pkgInput.version === "string" ? pkgInput.version.trim() : "";
+    const rows = this.store.listVersions(name);
+    const versionRow = requested ? this.store.getVersion(name, requested) : latestVersion(rows);
+    if (!versionRow) throw new ServiceError(404, `package not found for context: ${name}${requested ? `@${requested}` : ""}`);
+    const draft = this.artifacts.loadDraft(versionRow.artifactRef);
+    const lines: string[] = [
+      `[AgentHUB package context]`,
+      `Package: ${draft.package.name}@${draft.package.version} — ${draft.package.title}`,
+      draft.package.description ? `Description: ${draft.package.description}` : "",
+      `Files: ${this.artifacts.listFiles(versionRow.artifactRef).join(", ")}`,
+    ];
+    const candidates = draft.files.filter((file) => file.path === "AGENTS.md" || file.path === "readme.md" || file.path.endsWith("/SKILL.md"));
+    let used = 0;
+    for (const file of candidates) {
+      if (used > 16_000) break;
+      const text = clip(textOf(file.content), 4000);
+      lines.push(`--- ${file.path} ---\n${text}`);
+      used += text.length;
+    }
+    lines.push(`[End package context]`);
+    return { context: lines.filter(Boolean).join("\n"), packageInfo: { name: versionRow.packageName, version: versionRow.version } };
+  }
+
+  createRun(input: Record<string, unknown>, actor = "local"): RunRow {
+    if (!isRecord(input)) throw badRequest("run body must be an object");
+    if (typeof input.connectionId !== "string" || !input.connectionId.trim()) throw badRequest("connectionId is required");
+    const connection = this.createOrGetConnectionRow(input.connectionId.trim());
+    if (!connection.enabled) throw new ServiceError(409, `connection is disabled: ${connection.id}`);
+    const purpose = typeof input.purpose === "string" ? input.purpose : "invoke";
+    if (!RUN_PURPOSES.has(purpose as RunPurpose)) throw badRequest(`purpose must be one of: ${[...RUN_PURPOSES].join(", ")}`);
+    if (purpose === "fix") throw badRequest("use the fix-proposals endpoint for purpose fix");
+    if (!connection.purposes.includes(purpose)) {
+      throw new ServiceError(403, `connection is not enabled for purpose "${purpose}"`, { code: "purpose_not_allowed" });
+    }
+    if (purpose === "runtime-test") {
+      if (typeof input.testSuiteId !== "string" && input.spec === undefined) {
+        throw badRequest("runtime-test requires testSuiteId or spec");
+      }
+    } else if (typeof input.prompt !== "string" || !input.prompt.trim()) {
+      if (typeof input.message === "string" && input.message.trim()) {
+        input = { ...input, prompt: input.message };
+      } else {
+        throw badRequest("prompt is required");
+      }
+    }
+    const maxConcurrent = typeof connection.limits.maxConcurrentRuns === "number" ? connection.limits.maxConcurrentRuns : 1;
+    const active = this.store
+      .listRuns(1000)
+      .filter((row) => row.connectionId === connection.id && (row.status === "queued" || row.status === "running")).length;
+    if (active >= maxConcurrent) {
+      throw new ServiceError(429, `connection has reached maxConcurrentRuns (${maxConcurrent})`, { code: "too_many_runs" });
+    }
+
+    const storedInput: Record<string, unknown> = { ...input };
+    let spec: TestSpec | undefined;
+    let suite: TestSuiteRow | null = null;
+    if (purpose === "runtime-test") {
+      if (typeof input.testSuiteId === "string") {
+        suite = this.store.getTestSuite(input.testSuiteId);
+        if (!suite) throw new ServiceError(404, `test suite not found: ${input.testSuiteId}`);
+        const parsed = parseTestSpec(suite.spec);
+        if (!parsed.ok || !parsed.spec) throw new ServiceError(400, "stored test spec is invalid", { details: parsed.problems });
+        spec = parsed.spec;
+      } else {
+        const parsed = parseTestSpec(input.spec);
+        if (!parsed.ok || !parsed.spec) throw new ServiceError(400, "invalid test spec", { details: parsed.problems });
+        spec = parsed.spec;
+      }
+      storedInput.spec = spec;
+    }
+
+    const run = this.store.createRun({
+      connectionId: connection.id,
+      purpose,
+      status: "queued",
+      input: storedInput,
+      actor,
+    });
+    this.store.recordAudit({ actor, action: "run.created", targetType: "run", targetId: run.id, detail: { connectionId: connection.id, purpose } });
+    const controller = new AbortController();
+    this.activeControllers.set(run.id, controller);
+    const completion = this.executeRun(run, connection, { spec, suite, controller }).finally(() => {
+      this.activeControllers.delete(run.id);
+    });
+    this.runCompletions.set(run.id, completion);
+    return run;
+  }
+
+  private runOutcome(outcome: ConnectorRunResult["outcome"]): RunRow["status"] {
+    switch (outcome) {
+      case "succeeded":
+        return "succeeded";
+      case "needs-human":
+        return "needs-human";
+      case "cancelled":
+        return "cancelled";
+      default:
+        return "failed";
+    }
+  }
+
+  private async executeRun(
+    run: RunRow,
+    connection: ConnectionRow,
+    extras: { spec?: TestSpec; suite?: TestSuiteRow | null; controller: AbortController },
+  ): Promise<void> {
+    const startedAt = nowIso();
+    this.store.updateRun(run.id, { status: "running", startedAt });
+    this.emitRunEvent(run.id, "run.started", { type: "run.started", runId: run.id, connectionId: connection.id, purpose: run.purpose });
+    const timeoutMs = typeof connection.limits.timeoutMs === "number" ? connection.limits.timeoutMs : 300_000;
+    let terminalEmitted = false;
+    const emitCompleted = (outcome: RunRow["status"], summary?: Record<string, unknown>, error?: string): void => {
+      if (terminalEmitted) return;
+      terminalEmitted = true;
+      this.emitRunEvent(run.id, "run.completed", {
+        type: "run.completed",
+        outcome,
+        ...(summary ? { summary } : {}),
+        ...(error ? { error } : {}),
+      });
+    };
+    try {
+      const connector = this.connectorFor(connection);
+      if (run.purpose === "runtime-test") {
+        if (!extras.spec) throw new Error("missing test spec");
+        const results: TestCaseResult[] = [];
+        const suiteResult: TestSuiteResult = await runTestSuite(connector, extras.spec, {
+          signal: extras.controller.signal,
+          onEvent: async (event, caseId) => {
+            if (event.type === "run.completed") return;
+            this.emitRunEvent(run.id, event.type, { ...(event as unknown as Record<string, unknown>), caseId });
+          },
+          onCaseComplete: async (caseResult) => {
+            results.push(caseResult);
+            this.store.createTestResult({
+              runId: run.id,
+              suiteId: extras.suite?.id ?? null,
+              caseId: caseResult.caseId,
+              verdict: caseResult.verdict,
+              details: caseResult as unknown as Record<string, unknown>,
+            });
+            this.emitRunEvent(run.id, "test.case.completed", {
+              type: "test.case.completed",
+              caseId: caseResult.caseId,
+              verdict: caseResult.verdict,
+              assertions: caseResult.assertions,
+              durationMs: caseResult.durationMs,
+              ...(caseResult.error ? { error: caseResult.error } : {}),
+            });
+          },
+        });
+        // Ensure caseId is attached to streamed events: runner's onEvent above does not pass caseId through
+        // the connector event, so annotate from results is not needed for assertions; events remain readable.
+        const status: RunRow["status"] =
+          suiteResult.verdict === "passed"
+            ? "succeeded"
+            : suiteResult.verdict === "needs-human"
+              ? "needs-human"
+              : "failed";
+        const summary = {
+          kind: "runtime-test",
+          suiteId: extras.suite?.id ?? null,
+          suiteName: suiteResult.suiteName,
+          verdict: suiteResult.verdict,
+          cases: suiteResult.cases,
+          totalCases: results.length,
+        };
+        this.store.updateRun(run.id, {
+          status,
+          summary,
+          error: status === "failed" ? "one or more test cases did not pass" : null,
+          endedAt: nowIso(),
+        });
+        emitCompleted(status, summary, status === "failed" ? "one or more test cases did not pass" : undefined);
+        return;
+      }
+
+      const packageContext = this.packageContextFor(run.input);
+      const userPrompt = typeof run.input.prompt === "string" ? run.input.prompt : "";
+      const prompt = packageContext.context ? `${packageContext.context}\n\n${userPrompt}` : userPrompt;
+      const uiPolicy = typeof run.input.uiPolicy === "string" ? (run.input.uiPolicy as "deny" | "needs-human" | "auto-approve") : "deny";
+      const result = await connector.run({
+        prompt,
+        timeoutMs,
+        uiPolicy,
+        signal: extras.controller.signal,
+        onSession: async (sessionId) => {
+          this.store.updateRun(run.id, { sessionId });
+          this.emitRunEvent(run.id, "run.session", { type: "run.session", sessionId });
+        },
+        onEvent: async (event) => {
+          if (event.type === "run.completed") return;
+          this.emitRunEvent(run.id, event.type, event as unknown as Record<string, unknown>);
+        },
+      });
+      const status = this.runOutcome(result.outcome);
+      const summary = {
+        kind: run.purpose,
+        outcome: result.outcome,
+        finalText: result.finalText,
+        sessionId: result.sessionId ?? null,
+        ...(packageContext.packageInfo ? { package: packageContext.packageInfo } : {}),
+      };
+      this.store.updateRun(run.id, {
+        status,
+        summary,
+        error: result.error ?? null,
+        endedAt: nowIso(),
+        ...(result.sessionId ? { sessionId: result.sessionId } : {}),
+      });
+      emitCompleted(status, summary, result.error);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const status: RunRow["status"] = extras.controller.signal.aborted ? "cancelled" : "failed";
+      this.emitRunEvent(run.id, "run.error", { type: "run.error", message });
+      this.store.updateRun(run.id, { status, error: message, endedAt: nowIso() });
+      emitCompleted(status, { kind: run.purpose }, message);
+    }
+  }
+
+  cancelRun(id: string, actor = "local"): RunRow {
+    const run = this.getRun(id);
+    if (["succeeded", "failed", "cancelled", "needs-human"].includes(run.status)) return run;
+    const controller = this.activeControllers.get(id);
+    if (controller) controller.abort();
+    else this.store.updateRun(id, { status: "cancelled", endedAt: nowIso() });
+    this.store.recordAudit({ actor, action: "run.cancelled", targetType: "run", targetId: id });
+    return this.getRun(id);
+  }
+
+  // --------------------------------------------------------- test suites
+
+  createTestSuite(input: Record<string, unknown>, actor = "local"): TestSuiteRow {
+    if (!isRecord(input)) throw badRequest("test suite body must be an object");
+    const specRaw = input.spec !== undefined ? input.spec : input;
+    const parsed = parseTestSpec(specRaw);
+    if (!parsed.ok || !parsed.spec) throw new ServiceError(400, "invalid test spec", { code: "invalid_test_spec", details: parsed.problems });
+    const spec = parsed.spec;
+    const row = this.store.createTestSuite({
+      name: spec.name,
+      packageName: spec.package?.name ?? null,
+      packageVersion: spec.package?.version ?? null,
+      spec: spec as unknown as Record<string, unknown>,
+    });
+    this.store.recordAudit({ actor, action: "test_suite.created", targetType: "test_suite", targetId: row.id, detail: { name: spec.name, cases: spec.cases.length } });
+    return row;
+  }
+
+  listTestSuites(): TestSuiteRow[] {
+    return this.store.listTestSuites();
+  }
+
+  getTestSuite(id: string): TestSuiteRow {
+    const row = this.store.getTestSuite(id);
+    if (!row) throw new ServiceError(404, `test suite not found: ${id}`);
+    return row;
+  }
+
+  listTestResults(runId: string): TestResultRow[] {
+    this.getRun(runId);
+    return this.store.listTestResults(runId);
+  }
+
+  // -------------------------------------------------------- fix proposals
+
+  private buildFixPrompt(version: VersionRow, draft: ReturnType<ArtifactStore["loadDraft"]>, validation: BundleValidationReport): string {
+    const parts: string[] = [];
+    parts.push("You are fixing an AgentHUB / pi-web configuration bundle.");
+    parts.push("Return ONLY a JSON object (no markdown fences) with shape:");
+    parts.push('{"edits":[{"path":".pi/...","content":"<complete new file content>"}],"summary":"<short explanation>"}');
+    parts.push("Rules: only use paths that already exist in the bundle or are inside .pi/; never add credentials, .env files, auth.json, ssh.json, or keys; keep changes minimal; preserve unrelated content; SKILL.md frontmatter needs name and description; .pi/mcp.json must be a JSON object with an mcpServers object; replacing `.pi/bundle.json` content must remain valid JSON bundle declaration.");
+    parts.push(`Package: ${version.packageName}@${version.version}`);
+    parts.push(`Validation issues: ${JSON.stringify(validation.issues, null, 2)}`);
+    parts.push("Files:");
+    parts.push(`--- .pi/bundle.json
+${JSON.stringify(draft.package, null, 2)}`);
+    let budget = 160_000;
+    for (const file of draft.files) {
+      const text = textOf(file.content);
+      if (text.includes("\u0000") || text.length > budget) {
+        parts.push(`--- ${file.path} (skipped: binary or too large, ${text.length} chars)`);
+        continue;
+      }
+      parts.push(`--- ${file.path}\n${text}`);
+      budget -= text.length;
+    }
+    return parts.join("\n");
+  }
+
+  private applyEditsToDraft(
+    base: ReturnType<ArtifactStore["loadDraft"]>,
+    edits: Array<{ path: string; content: string }>,
+  ): ReturnType<ArtifactStore["loadDraft"]> {
+    const files = base.files.map((file) => ({ ...file }));
+    let packageDecl = { ...base.package } as Record<string, unknown>;
+    const indexByPath = new Map(files.map((file, index) => [file.path, index]));
+    for (const edit of edits) {
+      const safe = normalizeBundlePath(edit.path);
+      if (safe === ".pi/bundle.json") {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(edit.content);
+        } catch {
+          throw new ServiceError(422, `edit for .pi/bundle.json is not valid JSON`);
+        }
+        if (!isRecord(parsed)) throw new ServiceError(422, `.pi/bundle.json edit must be a JSON object`);
+        packageDecl = parsed;
+        continue;
+      }
+      const existingIndex = indexByPath.get(safe);
+      if (existingIndex !== undefined) {
+        files[existingIndex] = { path: safe, content: edit.content };
+      } else {
+        if (!safe.startsWith(".pi/") && safe !== "AGENTS.md" && safe !== "readme.md") {
+          throw new ServiceError(422, `fix edit path is outside allowed bundle layout: ${safe}`);
+        }
+        indexByPath.set(safe, files.length);
+        files.push({ path: safe, content: edit.content });
+      }
+    }
+    return {
+      format: "internal-bundle",
+      package: packageDecl as unknown as ReturnType<ArtifactStore["loadDraft"]>["package"],
+      files,
+    };
+  }
+
+  private parseFixEdits(finalText: string): { edits: Array<{ path: string; content: string }>; summary?: string } {
+    let parsed: unknown;
+    try {
+      parsed = extractJsonObject(finalText);
+    } catch (error) {
+      throw new ServiceError(422, `fix agent did not return valid JSON: ${error instanceof Error ? error.message : String(error)}`, {
+        code: "invalid_fix_response",
+      });
+    }
+    if (!isRecord(parsed) || !Array.isArray(parsed.edits)) {
+      throw new ServiceError(422, "fix agent response must contain an edits array", { code: "invalid_fix_response" });
+    }
+    if (parsed.edits.length > 50) throw new ServiceError(422, "fix agent proposed more than 50 edits", { code: "invalid_fix_response" });
+    const edits: Array<{ path: string; content: string }> = [];
+    let totalBytes = 0;
+    for (const rawEdit of parsed.edits) {
+      if (!isRecord(rawEdit) || typeof rawEdit.path !== "string" || typeof rawEdit.content !== "string") {
+        throw new ServiceError(422, "each edit must be { path: string, content: string }", { code: "invalid_fix_response" });
+      }
+      let safe: string;
+      try {
+        safe = normalizeBundlePath(rawEdit.path);
+      } catch {
+        throw new ServiceError(422, `fix edit has unsafe path: ${rawEdit.path}`, { code: "invalid_fix_response" });
+      }
+      totalBytes += Buffer.byteLength(rawEdit.content, "utf8");
+      if (totalBytes > 2 * 1024 * 1024) throw new ServiceError(422, "fix edits exceed 2MB", { code: "invalid_fix_response" });
+      edits.push({ path: safe, content: rawEdit.content });
+    }
+    return { edits, summary: typeof parsed.summary === "string" ? parsed.summary : undefined };
+  }
+
+  async createFixProposal(
+    name: string,
+    version: string,
+    connectionId: string,
+    actor = "local",
+  ): Promise<Record<string, unknown>> {
+    if (typeof connectionId !== "string" || !connectionId.trim()) throw badRequest("connectionId is required");
+    const versionRow = this.requireVersion(name, version);
+    const connection = this.createOrGetConnectionRow(connectionId.trim());
+    if (!connection.enabled) throw new ServiceError(409, `connection is disabled: ${connection.id}`);
+    if (!connection.purposes.some((purpose) => purpose === "fix" || purpose === "validate")) {
+      throw new ServiceError(403, "connection is not enabled for fix/validate purpose", { code: "purpose_not_allowed" });
+    }
+    const draft = this.artifacts.loadDraft(versionRow.artifactRef);
+    const baseDigest = draftDigest(draft);
+    const baseValidation = validateBundleDraft(draft);
+    const prompt = this.buildFixPrompt(versionRow, draft, baseValidation);
+    const connector = this.connectorFor(connection);
+    const timeoutMs = typeof connection.limits.timeoutMs === "number" ? connection.limits.timeoutMs : 300_000;
+    const result = await connector.run({ prompt, timeoutMs, uiPolicy: "deny" });
+    if (result.outcome !== "succeeded") {
+      this.store.recordAudit({
+        actor,
+        action: "fix.failed",
+        targetType: "package",
+        targetId: `${name}@${version}`,
+        outcome: "failure",
+        detail: { connectionId: connection.id, error: result.error },
+      });
+      throw new ServiceError(502, `fix agent did not succeed: ${result.error ?? result.outcome}`, { code: "fix_agent_failed" });
+    }
+    const parsed = this.parseFixEdits(result.finalText);
+    let proposedDraft: ReturnType<ArtifactStore["loadDraft"]>;
+    try {
+      proposedDraft = this.applyEditsToDraft(draft, parsed.edits);
+    } catch (error) {
+      if (error instanceof ServiceError) throw error;
+      throw new ServiceError(422, error instanceof Error ? error.message : String(error), { code: "invalid_fix_response" });
+    }
+    const proposedValidation = validateBundleDraft(proposedDraft);
+    const proposal = this.store.createFixProposal({
+      packageName: versionRow.packageName,
+      packageVersion: versionRow.version,
+      connectionId: connection.id,
+      baseDigest,
+      edits: parsed.edits,
+      summary: parsed.summary ?? null,
+      baseReport: baseValidation as unknown as Record<string, unknown>,
+      proposedReport: proposedValidation as unknown as Record<string, unknown>,
+      status: "proposed",
+      appliedVersion: null,
+    });
+    this.store.recordAudit({
+      actor,
+      action: "fix.proposed",
+      targetType: "fix_proposal",
+      targetId: proposal.id,
+      detail: { package: `${name}@${version}`, connectionId: connection.id, edits: parsed.edits.length, proposedOk: proposedValidation.ok },
+    });
+    return this.fixProposalView(proposal);
+  }
+
+  listFixProposals(name: string, version: string): Array<Record<string, unknown>> {
+    this.requireVersion(name, version);
+    return this.store.listFixProposals(name, version).map((row) => this.fixProposalView(row));
+  }
+
+  getFixProposal(id: string): Record<string, unknown> {
+    const row = this.store.getFixProposal(id);
+    if (!row) throw new ServiceError(404, `fix proposal not found: ${id}`);
+    return this.fixProposalView(row);
+  }
+
+  private fixProposalView(row: FixProposalRow): Record<string, unknown> {
+    return {
+      id: row.id,
+      packageName: row.packageName,
+      packageVersion: row.packageVersion,
+      connectionId: row.connectionId,
+      baseDigest: row.baseDigest,
+      edits: row.edits,
+      summary: row.summary,
+      baseReport: row.baseReport,
+      proposedReport: row.proposedReport,
+      status: row.status,
+      createdAt: row.createdAt,
+      appliedVersion: row.appliedVersion,
+    };
+  }
+
+  applyFixProposal(id: string, options: { version?: string; publish?: boolean; actor?: string } = {}): {
+    proposal: Record<string, unknown>;
+    version: VersionRow;
+    validation: BundleValidationReport;
+  } {
+    const actor = options.actor ?? "local";
+    const proposal = this.store.getFixProposal(id);
+    if (!proposal) throw new ServiceError(404, `fix proposal not found: ${id}`);
+    if (proposal.status !== "proposed") throw new ServiceError(409, `fix proposal is ${proposal.status}, not proposed`);
+    const baseVersion = this.requireVersion(proposal.packageName, proposal.packageVersion);
+    const baseDraft = this.artifacts.loadDraft(baseVersion.artifactRef);
+    if (draftDigest(baseDraft) !== proposal.baseDigest) {
+      throw new ServiceError(409, "base package content changed since the fix was proposed; re-run fix", { code: "base_digest_mismatch" });
+    }
+    const draft = this.applyEditsToDraft(baseDraft, proposal.edits);
+    const validation = validateBundleDraft(draft);
+    if (!validation.ok) {
+      throw new ServiceError(422, "proposed fix still has validation errors; cannot apply", { code: "validation_failed", details: validation });
+    }
+    const nextVersion = options.version?.trim() || bumpPatch(baseVersion.version);
+    if (!nextVersion) {
+      throw new ServiceError(400, "base version is not SemVer; pass an explicit version", { code: "version_required" });
+    }
+    if (normalizeBundleName(String(draft.package.name)).name !== draft.package.name) {
+      throw new ServiceError(422, "fix changed the bundle name to an invalid value");
+    }
+    const newPkg: Record<string, unknown> = { ...(draft.package as unknown as Record<string, unknown>), version: nextVersion };
+    const newDraft = { ...draft, package: newPkg as unknown as typeof draft.package };
+    const existing = this.store.getVersion(String(newPkg.name), nextVersion);
+    const artifact = this.artifacts.writeDraft(newDraft as typeof draft);
+    if (existing && existing.digest !== artifact.digest) {
+      throw new ServiceError(409, `version ${String(newPkg.name)}@${nextVersion} already exists with a different digest`);
+    }
+    const now = nowIso();
+    const status: VersionRow["status"] = options.publish ? "published" : "draft";
+    this.store.upsertPackage(String(newPkg.name), String(newPkg.title), typeof newPkg.description === "string" ? newPkg.description : null);
+    const version = this.store.saveVersion({
+      ...(existing ? { id: existing.id } : {}),
+      packageName: String(newPkg.name),
+      version: nextVersion,
+      channel: typeof newPkg.channel === "string" ? newPkg.channel : "stable",
+      title: String(newPkg.title),
+      description: typeof newPkg.description === "string" ? newPkg.description : null,
+      manifest: newPkg,
+      source: newPkg.source && typeof newPkg.source === "object" ? (newPkg.source as Record<string, unknown>) : null,
+      digest: artifact.digest,
+      artifactRef: artifact.digest,
+      status,
+      report: { schemaVersion: 1, generatedAt: now, source: { path: `fix:${id}` }, package: { name: String(newPkg.name), version: nextVersion, title: String(newPkg.title) }, findings: [], requiresReview: false, fixProposalId: id } as unknown as Record<string, unknown>,
+      createdAt: now,
+      publishedAt: status === "published" ? now : null,
+    });
+    const updatedProposal = this.store.updateFixProposal(id, { status: "applied", appliedVersion: nextVersion })!;
+    this.store.recordAudit({
+      actor,
+      action: "fix.applied",
+      targetType: "package",
+      targetId: `${String(newPkg.name)}@${nextVersion}`,
+      detail: { proposalId: id, base: `${baseVersion.packageName}@${baseVersion.version}`, status },
+    });
+    return { proposal: this.fixProposalView(updatedProposal), version, validation };
+  }
+
+  // ---------------------------------------------------------------- audit
+
+  listAudit(limit = 100): AuditRow[] {
+    return this.store.listAudit(limit);
+  }
+}
+
+export { runTestSuite };

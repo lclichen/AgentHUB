@@ -1,6 +1,6 @@
 # AgentHUB 架构
 
-> 状态：**规划 + Phase 0 骨架**（2026-12-17）。标注“已实现”的模块存在于 `src/`；其余为待实现设计，不是现状描述。
+> 状态：**Phase 1–3 MVP 已实现 + 规划**（2026-12-17）。已实现的模块与 API 见下文“实施状态（2026-12-17）”；其余为待实现设计（Phase 4/服务凭证等）。
 
 ## 1. 目标与非目标
 
@@ -200,3 +200,26 @@ agenthub/
 ```
 
 实现新模块时保持小文件、纯函数可测（参考 pi-web 的测试组织但不要引入其框架依赖）。
+
+---
+
+## 9. 实施状态（2026-12-17）
+
+已落地（代码位置）：
+
+- `src/importer/zip.ts`：安全 zip 解包 + wrapper 剥离 + raw digest；`src/importer/adapters/{marketplace,apm,internal-bundle}.ts`。
+- `src/validators/bundle.ts`：确定性 bundle 校验器（声明/路径/MCP/models/skills/agents/extensions）。
+- `src/storage/store.ts`：SQLite schema/CRUD；`src/storage/artifacts.ts`：sha256 内容寻址制品库（目录不可变 + export zip）。
+- `src/vault/secrets.ts`：AES-256-GCM Vault（`AGENTHUB_MASTER_KEY`）。
+- `src/connectors/{types,fake,piweb}.ts`：Connector 契约/模拟连接器/pi-web 嵌入通道连接器。
+- `src/tests/{assertions,runner}.ts` + `src/test-spec.ts`：测试规格/断言/套件执行。
+- `src/services/hub.ts`：业务编排（导入 preview/stage/apply、包版本/发布/导出、连接/密钥、Run 事件/SSE/取消、测试套件/结果、修复提案/应用、审计）。
+- `src/server/app.ts` + `public/`：HTTP API + SSE + 可选 Bearer Token + 静态工作台。
+- `src/cli.ts`：`import`（目录/zip）、`import-marketplace`、`detect`、`validate`、`serve`。
+
+实际 API 路由（与 §5 草案的差异）：
+
+- 已实现：`GET /health`；`GET/POST /api/v1/imports`；`GET /api/v1/imports/:id`；`POST /api/v1/imports/:id/apply|discard`；`DELETE /api/v1/imports/:id`；`GET /api/v1/packages`、`GET /api/v1/packages/:name`、`GET .../versions/:version`、`GET .../files/*`、`POST .../validate|publish|deprecate`、`GET .../export`；`POST /api/v1/exports`；`GET/POST /api/v1/connections`、`GET/PATCH/DELETE /api/v1/connections/:id`、`POST .../test`；`GET/POST /api/v1/runs`、`GET /api/v1/runs/:id`、`GET .../events`、`POST .../cancel`、`GET .../results`；`GET/POST /api/v1/test-suites`、`GET /api/v1/test-suites/:id`、`POST .../runs`；`GET/POST /api/v1/packages/:name/versions/:version/fix-proposals`、`GET/POST /api/v1/fix-proposals/:id[/apply]`；`GET /api/v1/audit`。
+- 未实现：独立 `/api/v1/validations` 资源、`POST /api/v1/imports` 的 marketplace 批量（仅 CLI）、`/api/v1/runs/:id/events` 的 Last-Event-ID 请求头回放（当前全量回放 + 客户端 seq 去重）、`.apkg` 打包、RBAC 角色、多实例同步。
+
+存储：当前用单进程 `node:sqlite`（WAL）+ 本地内容寻址目录；迁移 PostgreSQL/对象存储的接口抽象尚未做，但表结构避免方言特性、digest/artifactRef 可迁移。

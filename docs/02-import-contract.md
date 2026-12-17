@@ -1,6 +1,6 @@
 # 外部格式入站导入契约
 
-> 状态：2026-12-17 Phase 0 已实现目录输入的 5 个适配器，其余为设计。**任何外部格式都只导入为内部规范，不直接执行、不静默丢弃、不自动发布。**
+> 状态：2026-12-17 **Phase 1 已实现**：目录/zip 输入、`claude-plugin`/`agent-skill`/`agents-md`/`mcp-config`/`mcp-registry`/`apm`/`internal-bundle` 适配器、Claude marketplace 本地批量导入（CLI）、确定性校验器与测试。**任何外部格式都只导入为内部规范，不直接执行、不静默丢弃、不自动发布。**
 > 对应代码：`src/importer/`；相关 ADR：`docs/decisions/0002-inbound-first.md`、`0001-canonical-bundle-v4.md`。
 
 ## 1. 总原则
@@ -240,3 +240,60 @@ source（当前：目录；规划：zip / git / URL / 上传流）
 - [ ] pi-web 侧确认：是否支持 `source` 字段、是否支持 bundle 根路径变量（替换 `CLAUDE_PLUGIN_ROOT`）。
 - [ ] 导入报告 JSON Schema 与代码自动同步（测试校验 schema）。
 - [ ] 与 pi-web 的导入闸门做对比测试（同一 fixture 输出能被 `pi-web-110` 的 `importProjectConfigBundle` 接受，必要时在 pi-web 侧跑集成测试）。
+
+---
+
+## 9. Phase 1 实施补充（2026-12-17）
+
+### 9.1 zip 源与 canonical bundle 再导入
+
+- `importZipBuffer(buffer, { filename?, format?, maxEntries?, maxTotalBytes?, maxFileBytes? })`（`src/importer/zip.ts`）：
+  - 解包到系统临时目录（用完即删），不直接相信 JSZip 清洗后的 entry.name：先校验原始名字（`unsafeOriginalName`）再校验规范化路径；拒绝 `..`/绝对路径/重复条目。
+  - 默认上限：20,000 条目、解压总量 200MB、单文件 100MB；输入 zip 本身 ≤200MB（HTTP 上传限制）。
+  - 扫描 ZIP central directory 检测 Unix symlink 条目（mode `S_IFLNK`）并拒绝整包（JSZip 不保留 unixPermissions，读取侧需自行扫描）。
+  - 跳过 `__MACOSX/`、`.DS_Store`、`Thumbs.db`；若全部文件共有一个顶层目录则剥离该 wrapper（但**不剥** `.pi` / `labs` / `.apkg_runtime`，避免 canonical bundle 被误剥）；剥离记录 `zip-wrapper-removed` info finding。
+  - `report.source` 改为 `{ path: filename|<zip>, digest: "sha256:<zip bytes>" }`；再跑 `importDirectory` 做格式识别与适配。
+- `internal-bundle` 适配器（`src/importer/adapters/internal-bundle.ts`）：读取根 `.pi/bundle.json`（要求 name/title/version），保留声明字段（含未知字段/source）并复制全部文件到 draft；随后由确定性校验器检查路径/凭据/结构。供上传 pi-web 导出的现有 bundle 做目录化/校验/修复。
+
+### 9.2 Claude marketplace（`claude-marketplace`，CLI 批量）
+
+- 识别：`.claude-plugin/marketplace.json`。
+- `importMarketplace(root)`（`src/importer/adapters/marketplace.ts`）返回 `MarketplaceImportResult`：`{schemaVersion:1, format:"claude-marketplace", marketplace:{name,owner?,pluginCount}, entries:[{name, sourceKind, sourceRef, status:"imported|skipped|failed", result?, error?}], warnings}`。
+- 仅导入**本地相对 source**：
+  - `source` 为相对路径字符串（非 `<scheme>:`、非 `git@`），或对象 `{source:"local"|"path"|"relative"|"", path|dir:"..."}`。
+  - 解析后必须仍在 marketplace 根内（realpath 校验）；符号链接逃逸拒绝。
+  - 每个本地目录调用 `importDirectory()`，保留各自 package。
+- 外部 source（github/git/url/npm/command/archive 等）**不自动拉取/执行**：entry status=`skipped`，error 说明手工处理；缺失/非法路径 status=`failed`。
+- CLI：`agenthub import-marketplace <sourceDir> --out <outDir> [--force] [--json] [--strict]`；每个 imported 包写到 `<out>/<packageName>/`。服务端批量 API 尚未实现。
+
+### 9.3 APM / OpenAPM（`apm`）
+
+`importApm(root)`（`src/importer/adapters/apm.ts`）当前支持范围（启发式、保守）：
+
+- 读取 `apm.yml`（YAML mapping）：`name`（→ bundle name 归一化）、`version`（normalizeVersion）、`description`、`keywords`/`tags`；`targets` 存在但未含 `pi` 时 warning `apm-target-pi-missing`（仍导入）。
+- 本地技能：
+  - 根 `skills/**/SKILL.md`（常见布局）：复用 Agent Skills 导入逻辑合并到 `.pi/skills/`；
+  - `dependencies.apm[]`（字符串本地相对路径，或对象 `{path}`）：目录内含 `SKILL.md` 时合并；`{git: ...}` 或非本地路径进 `unsupported` + `apm-external-dependency` warning，**不拉取**。
+  - 本地路径必须 realpath 在包根内；越界/缺失按非本地处理并 warning。
+- MCP：根 `.mcp.json`（或 `mcp.json`）的 `mcpServers`，以及 `dependencies.mcp`（server map / `{servers:{...}}` / 带 `name` 的数组）→ `.pi/mcp.json`（经 `normalizeMcpServersMap`）；合并同名后者覆盖 warning；形状不支持则 warning+unsupported。
+- 根 `AGENTS.md`/`README.md` 按既有规则映射；`apm.lock.yaml`、`apm-policy.yml` 只解析后在 findings 记录 info（`apm-lock-noted` / `apm-policy-noted`），**不写入 bundle**；锁文件完整性校验尚未实现。
+- 其余文件 unsupported；`source.format = "apm"`。尚未实现依赖解析/安装、policy 强制执行、git/npm 拉取。
+
+### 9.4 确定性校验器（`src/validators/bundle.ts`）
+
+- 导出 `validateBundleDraft(draft)`、`loadBundleFromDirectory(dir)`、`validateBundleDirectoryFull(dir)`（以及兼容包装 `src/validate.ts` 的 `validateBundleDirectory`）。
+- 报告：`{schemaVersion:1, ok, checkedAt, package?, issues: ValidationIssue[], summary:{errors,warnings,infos,files,bytes}}`；`ok = errors === 0`。
+- 检查项：
+  - 声明：name 规则、title/version 非空（非 SemVer 仅 warning，pi-web 容忍字符串 version）、channel/dependencies/tags(≤20/≤40)/whenToUse(≤300)/prompts(≤10/≤300)/configFiles(≤20，`.pi/` 下，排除保留路径与凭据名/扩展 package.json)/installTarget。
+  - 文件：路径安全、重复路径、文件数 ≤20000、总量 ≤200MB、凭据文件名（`auth.json`/`ssh.json`/`sandbox-platform.json`/`.env*`/`credentials*`/`*.pem|key|p12|pfx`）永不允许、`.pi/bundles|attachments|artifacts` 拒绝、根仅允许 `AGENTS.md`/`readme.md`/`manifest.json`/`.apkg_runtime` 白名单、`labs/` 仅 info。
+  - `.pi/mcp.json`：JSON、`mcpServers` 对象、server 名 `[A-Za-z0-9_-]`、endpoint command/url/socket、args/env/headers/auth/transport/timeout 类型；引用 `CLAUDE_*` 时 warning `mcp-claude-placeholder`。
+  - `.pi/models.json`：providers/models 基本结构，拒绝仅 modelList 旧格式。
+  - `.pi/skills/*/SKILL.md`：frontmatter 有效性、name/description 必填（error）、Claude 扩展字段 warning。
+  - `.pi/agents/*.md`、`.pi/prompts/*.md`：frontmatter 解析 warning。
+  - `.pi/extensions/*/package.json`：JSON 对象校验（error）。
+- 测试：`test/validator.test.ts`（合法、MCP、技能/保留路径/凭据、models/扩展）。
+
+### 9.5 尚未覆盖 / 后续
+
+- 导出/导入校验器不替代 pi-web：信任、`.apkg` 许可/完整性、runtime 路径白名单、MCP 实际连接探测、cross-repo 集成测试仍需 pi-web 侧完成。
+- git/URL 远程导入、marketplace 服务端批量 API、MCP `packages[]` 安装映射、schema 自动同步测试仍未做（见 roadmap Phase 1 未完成项）。

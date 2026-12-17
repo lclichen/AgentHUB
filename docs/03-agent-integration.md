@@ -1,6 +1,6 @@
 # AgentHUB 接入 Agent WebUI（连接、调用、检查/修复、运行测试）
 
-> 状态：**设计阶段**（2026-12-17）。当前仓库**尚未实现**连接器、凭证保管库、运行编排或测试执行；本文固定接口目标与安全边界，实现时先把“已确认的 pi-web 事实”当契约，再补代码与测试。
+> 状态：**Phase 3 MVP 已实现（2026-12-17）**：`PiWebConnector`（嵌入通道）、`FakeConnector`、AES-256-GCM 凭证库、Connection API、Run 编排/SSE/取消、Test Spec/断言/测试套件、Agent 修复建议/应用、静态工作台均已落地；**尚未**对真实 pi-web 实例做端到端验证，也**尚未**实施 pi-web 受限服务凭证。详见文末“实施记录”。
 > 相关：`docs/00-project-map.md` §3.3、`docs/decisions/0003-agent-connection-auth.md`、`docs/01-architecture.md` §6。
 
 ## 1. 目标场景
@@ -250,3 +250,44 @@ cases:
 3. **`PiWebConnector` MVP**：实现 `/api/embed/auth` 换 token、`ensure_session` → SSE → `prompt` → 事件归一化 → `abort`；对 pi-web 测试实例做真实验证（需要用户提供测试 VM/URL 与测试 Key，**不要把真实 Key 写进仓库或测试**）。
 4. **运行/测试编排**：测试规格 schema、断言器、报告、UI；连接真实测试项目验证 `get_tools`/技能/命令加载与 UI 确认处理。
 5. **服务凭证路线**（需用户批准改 pi-web）：为 AgentHUB 提供专用 scoped token 与测试工作区准备，替代对真实用户 `sk_` + 嵌入项目的依赖。
+
+---
+
+## 8. Phase 3 实施记录（2026-12-17）
+
+### 8.1 已实现模块
+
+- **Connector**（`src/connectors/`）：
+  - `types.ts`：`AgentConnector`、`ConnectorConfig`、`HubEvent`（run.status/assistant.delta/assistant.message/tool.call/tool.result/ui.request/usage/run.error/run.completed）、`ConnectorTestResult`、`ConnectorRunResult`、`ConnectorError`、`UiPolicy`。
+  - `piweb.ts`：实现本文 §3–§4 的嵌入通道流程；token 内存缓存和 401 重换；`ensure_session` → 订阅 SSE（等待 `connected` 最多 1.5s）→ prompt；SSE 解析与事件归一化；`extension_ui_request` 分发：
+    - 默认 `deny`：对 `select/confirm/input/editor` 回 `{type:"extension_ui_response", id, cancelled:true}` 并记 `ui.request action=denied`；`custom` 按 needs-human 标记并中止（尚未按 `custom_ui_result` 交互）。
+    - `needs-human`：记录 `ui.request action=needs-human`、回 cancelled 取消阻塞、发 `abort`、Run 终态 `needs-human`。
+    - `auto-approve`：仅 `confirm` 回 `confirmed:true`、`select` 回第一项，其余回 cancelled（显式保守）。
+    - `notify/setStatus/setWidget/setTitle/...` 记 `ui.request action=ignored`（不阻塞）。
+    - `prompt_done` 后等待 `agent_settled`；若 600ms 宽限无 `agent_settled` 且非 subagentsActive 则以 prompt_done 收口；`agent_settled`、`prompt_error`、`startup_error`、`session_ended`、timeout、abort 均收口；总超时默认 5 分钟、上限 1h。
+  - `fake.ts`：确定性测试/离线演示连接器（支持 TOOL/NEEDS_UI/FAIL 提示）。
+- **Vault**（`src/vault/secrets.ts`）：`AGENTHUB_MASTER_KEY` → SHA-256 派生 AES-256-GCM key；随机 12B IV；密文 `v1.<iv>.<tag>.<ct>` base64url；响应只给 `hasKey`/`keyHint`（`sk_…xx`）；不落日志。
+- **Store/Run**（`src/storage/store.ts`、`src/services/hub.ts`）：
+  - Run 表 + run_events（`seq` 单调递增、`at`、`type`、`payload_json`）；每 Run 一个 EventEmitter，`subscribeRun()`；SSE 端点先订阅再回放已有事件（按 seq 去重），终态后 50ms 关闭；15s 心跳注释帧。
+  - `POST /api/v1/runs`（purpose invoke/assistant/runtime-test；`purpose=fix` 被拒由 fix-proposals 接口负责）；`GET /api/v1/runs`、`GET /api/v1/runs/:id`、`GET /api/v1/runs/:id/events`、`POST /api/v1/runs/:id/cancel`、`GET /api/v1/runs/:id/results`。
+  - 并发限制：连接 `limits.maxConcurrentRuns`（默认 1），超出 429 `too_many_runs`；timeoutMs 来自 `limits.timeoutMs`（默认 300000）。
+  - 普通运行会把 package context（声明 + readme/AGENTS.md/SKILL.md 摘要）拼到 prompt 前面；runtime-test 按 test spec 逐 case 调用，过滤连接器自己的 run.completed，只保留一个 Run 终态 `run.completed`；每 case 写 `test_results` 并发 `test.case.completed` 事件（含 caseId/verdict/assertions）。
+- **Test Spec/断言**（`src/test-spec.ts`、`src/tests/`）：验证/执行/断言如本文 §5.3；`POST /api/v1/test-suites`、`GET /api/v1/test-suites`、`GET /api/v1/test-suites/:id`、`POST /api/v1/test-suites/:id/runs`。
+- **Fix**（`src/services/hub.ts`）：给连接发送诊断 + 文件内容（最多约 160k 字符，二进制/超大跳过），要求返回 `{edits:[{path,content}],summary}`；路径安全与 2MB/50 edits 限制；proposal 保存 base/proposed validation；apply 时校验 base digest 未变化、proposal 无 error（`ok`）、默认 SemVer patch+1、生成新版本（默认 draft，可 published），旧版本不变。**注意**：修复直连调用没有写入 Run 事件流（仅在 audit 记录 `fix.failed/proposed/applied`）；如需 UI 追踪可后续复用 run 管线。
+- **UI**（`public/`）：连接 token（localStorage）输入；包目录/版本/文件预览/校验/发布/弃用/导出/修复；导入上传预览与应用；连接表单/测试/删除；运行表单（连接/用途/prompt/测试套件/uiPolicy/包上下文）、测试套件 JSON 创建、运行列表、事件流（token 用 fetch 读 SSE，无 token 用 EventSource）、取消；审计列表。
+
+### 8.2 测试覆盖（`test/`）
+
+- `piweb-connector.test.ts`：本地模拟 pi-web HTTP 服务（`/api/embed/auth`、`/api/models`、`/api/agent/new`、`/api/agent/:id/events` SSE、`/api/agent/:id` 命令），验证连接测试/错误 key、正常 prompt+工具事件、UI deny、needs-human、prompt_error、取消（abort 发出）。**不覆盖**真实 pi-web 的鉴权/会话实现差异。
+- `service-hub.test.ts`：导入/校验/发布/导出、连接密钥与 CRUD、Run/测试套件事件与结果、修复建议与应用。
+- `http-server.test.ts`：全部 HTTP 路由、SSE、导出 zip、静态页、API Token 401/200。
+- `test-runner.test.ts`：test spec 校验、断言、套件执行。
+- `validator.test.ts` + Phase 1 导入测试 + Phase 0 测试，共 40 项。
+
+### 8.3 已知缺口 / 下一步
+
+1. **真实 pi-web 验证**：尚未用真实 VM/实例跑过（需用户提供测试 URL、嵌入产品项目、平台 Key；不要写进仓库）。真实 pi-web 的 `/api/embed/auth` 返回字段、SSE 事件形状、`extension_ui_request` 细节需实测校准。
+2. **服务凭证**：仍依赖真实用户平台 `sk_` + 嵌入产品/项目 + 内存令牌 + 嵌入命令白名单；受限服务凭证/测试工作区准备需在 `pi-web-110` 实施（需用户批准）。
+3. **修复流程**：custom UI 交互、修复运行事件流、修复提议的差异预览（目前只展示 edits 列表/JSON）。
+4. **安全**：Connection URL 仅做语法校验，SSRF 网络白名单/元数据地址拦截未实现；RBAC 仅可选单一 API Token；生产需反向代理/网络 ACL。
+5. **SSE 客户端**：服务端回放/去重已实现；UI 无 token 用 EventSource 断线重连后可能重复追加事件（浏览器自动 Last-Event-ID 支持有限），后续可改为 fetch 流+lastEventId 或去重 seq。

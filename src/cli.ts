@@ -1,26 +1,42 @@
 #!/usr/bin/env node
-import { detectFormat, importDirectory, writeBundleDraft } from "./importer/index.ts";
-import type { ImportFormat, ImportReport } from "./importer/types.ts";
+import { readFileSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
+import {
+  detectFormat,
+  importDirectory,
+  importMarketplace,
+  importZipBuffer,
+  writeBundleDraft,
+} from "./importer/index.ts";
+import type { ImportFormat, ImportReport, ImportResult } from "./importer/types.ts";
 import { ImportError } from "./importer/types.ts";
 import { validateBundleDirectory } from "./validate.ts";
 
-const USAGE = `AgentHUB CLI (phase 0)
+const USAGE = `AgentHUB CLI (phase 1)
 
 Usage:
-  agenthub import <sourceDir> --out <dir> [--format <fmt>] [--force] [--dry-run] [--json] [--strict]
+  agenthub import <sourceDir|source.zip> --out <dir> [--format <fmt>] [--force] [--dry-run] [--json] [--strict]
+  agenthub import-marketplace <sourceDir> --out <dir> [--force] [--json] [--strict]
   agenthub detect <sourceDir>
   agenthub validate <bundleDir>
+  agenthub serve [--port 8791] [--data <dir>] [--host 127.0.0.1]
   agenthub --help
 
-Supported import formats (directory input):
+Supported import formats:
   claude-plugin   .claude-plugin/plugin.json + skills/ commands/ agents/ .mcp.json
   agent-skill     one SKILL.md at root, or <name>/SKILL.md directories
   agents-md       AGENTS.md / agents.md
   mcp-config      .mcp.json
   mcp-registry    server.json (remotes mapped; packages reported for manual mapping)
+  apm             apm.yml (+ local skills, .mcp.json / dependencies.mcp)
+  zip sources are extracted safely then auto-detected (wrapper directory stripped)
+
+Marketplace:
+  Claude Code marketplace.json entries with local relative sources are imported;
+  external github/git/url/npm/command sources are reported as skipped.
 `;
 
-const VALUE_FLAGS = new Set(["out", "format"]);
+const VALUE_FLAGS = new Set(["out", "format", "port", "data", "host"]);
 
 interface ParsedArgs {
   positionals: string[];
@@ -67,11 +83,29 @@ function printHumanReport(report: ImportReport, output?: string): void {
   if (output) console.log(`Output:          ${output}`);
 }
 
-function runImport(args: ParsedArgs): number {
+function readSource(source: string): { kind: "dir"; path: string } | { kind: "zip"; buffer: Uint8Array; filename: string } {
+  const stats = statSync(source);
+  if (stats.isDirectory()) return { kind: "dir", path: source };
+  if (stats.isFile() && /\.zip$/i.test(source)) {
+    return { kind: "zip", buffer: readFileSync(source), filename: basename(source) };
+  }
+  throw new Error(`Source must be a directory or .zip file: ${source}`);
+}
+
+async function importOne(source: string, formatFlag?: string): Promise<ImportResult> {
+  const format = formatFlag as ImportFormat | undefined;
+  const input = readSource(source);
+  if (input.kind === "zip") {
+    return importZipBuffer(input.buffer, { filename: input.filename, ...(format ? { format } : {}) });
+  }
+  return importDirectory(input.path, format ? { format } : {});
+}
+
+async function runImport(args: ParsedArgs): Promise<number> {
   const source = args.positionals[0];
   const out = args.flags.get("out");
   if (!source || typeof out !== "string") {
-    console.error("import requires <sourceDir> and --out <dir>");
+    console.error("import requires <sourceDir|source.zip> and --out <dir>");
     return 2;
   }
   const formatFlag = args.flags.get("format");
@@ -80,7 +114,7 @@ function runImport(args: ParsedArgs): number {
     return 2;
   }
   try {
-    const result = importDirectory(source, formatFlag ? { format: formatFlag as ImportFormat } : {});
+    const result = await importOne(source, formatFlag);
     let output: string | undefined;
     if (!args.flags.has("dry-run")) {
       const written = writeBundleDraft(result.draft, out, { force: args.flags.has("force") });
@@ -104,7 +138,69 @@ function runImport(args: ParsedArgs): number {
   }
 }
 
-function main(argv: string[]): number {
+function runMarketplaceImport(args: ParsedArgs): number {
+  const source = args.positionals[0];
+  const out = args.flags.get("out");
+  if (!source || typeof out !== "string") {
+    console.error("import-marketplace requires <sourceDir> and --out <dir>");
+    return 2;
+  }
+  try {
+    const result = importMarketplace(source);
+    const outputs: Record<string, string> = {};
+    for (const entry of result.entries) {
+      if (entry.status !== "imported" || !entry.result) continue;
+      const target = join(out, entry.result.draft.package.name);
+      writeBundleDraft(entry.result.draft, target, { force: args.flags.has("force") });
+      outputs[entry.name] = target;
+    }
+    if (args.flags.has("json")) {
+      console.log(JSON.stringify({ marketplace: result, outputs }, null, 2));
+    } else {
+      console.log(`Marketplace: ${result.marketplace.name} (${result.marketplace.pluginCount} plugin entries)`);
+      for (const entry of result.entries) {
+        const target = outputs[entry.name];
+        console.log(
+          `  [${entry.status}] ${entry.name} (${entry.sourceKind}: ${entry.sourceRef})${entry.error ? ` — ${entry.error}` : ""}${target ? ` -> ${target}` : ""}`,
+        );
+      }
+      for (const warning of result.warnings) console.log(`  warning: ${warning}`);
+    }
+    const hasFailure = result.entries.some((entry) => entry.status === "failed");
+    const hasReview = result.entries.some(
+      (entry) => entry.status !== "imported" || (entry.result?.report.requiresReview ?? false),
+    );
+    return args.flags.has("strict") && (hasFailure || hasReview) ? 1 : hasFailure ? 1 : 0;
+  } catch (error) {
+    console.error(`Marketplace import failed: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+async function runServe(args: ParsedArgs): Promise<number> {
+  const portValue = args.flags.get("port");
+  const dataValue = args.flags.get("data");
+  const hostValue = args.flags.get("host");
+  const port = typeof portValue === "string" ? Number(portValue) : Number(process.env.AGENTHUB_PORT ?? 8791);
+  const dataDir = typeof dataValue === "string" ? dataValue : process.env.AGENTHUB_DATA_DIR ?? join(process.cwd(), "data");
+  const host = typeof hostValue === "string" ? hostValue : process.env.AGENTHUB_HOST ?? "127.0.0.1";
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    console.error(`Invalid port: ${String(portValue)}`);
+    return 2;
+  }
+  const { startServer } = await import("./server/app.ts");
+  const server = await startServer({ port, host, dataDir });
+  console.log(`AgentHUB listening on http://${host}:${server.port} (data: ${dataDir})`);
+  const close = () => {
+    void server.close().finally(() => process.exit(0));
+  };
+  process.on("SIGINT", close);
+  process.on("SIGTERM", close);
+  await new Promise<void>(() => {});
+  return 0;
+}
+
+async function main(argv: string[]): Promise<number> {
   const command = argv[0];
   if (!command || command === "--help" || command === "-h" || command === "help") {
     console.log(USAGE);
@@ -117,10 +213,19 @@ function main(argv: string[]): number {
       console.error("detect requires <sourceDir>");
       return 2;
     }
-    console.log(detectFormat(source));
-    return 0;
+    try {
+      const stats = statSync(source);
+      if (stats.isFile() && /\.zip$/i.test(source)) console.log("zip");
+      else console.log(detectFormat(source));
+      return 0;
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      return 1;
+    }
   }
   if (command === "import") return runImport(args);
+  if (command === "import-marketplace") return runMarketplaceImport(args);
+  if (command === "serve") return runServe(args);
   if (command === "validate") {
     const dir = args.positionals[0];
     if (!dir) {
@@ -141,4 +246,4 @@ function main(argv: string[]): number {
   return 2;
 }
 
-process.exitCode = main(process.argv.slice(2));
+process.exitCode = await main(process.argv.slice(2));

@@ -73,7 +73,7 @@ export interface BundleDeclarationDraft {
   whenToUse?: string;
   installTarget?: "slot" | "root";
   prompts?: string[];
-  configFiles?: BundleConfigFileDraft[];
+  configFiles?: Array<BundleConfigFileDraft | string>;
   source?: BundleSourceInfo;
 }
 

@@ -15,12 +15,15 @@
    - 计划与下一步：`docs/04-roadmap.md`
 4. `docs/decisions/`：已定方向；推翻前先写明理由并新增 ADR。
 
-## 当前状态（2026-12-17）
+## 当前状态（2026-12-17，Phase 0–3 MVP）
 
-- **Phase 0 已完成**：项目目录、交接文档、CLI 入站导入第一版（目录输入）与 12 个测试。
-- **已实现**：`detect` / `import` / `validate` CLI；适配器 `claude-plugin`、`agent-skill`、`agents-md`、`mcp-config`、`mcp-registry`；路径安全、ImportReport、写出 `.pi/bundle.json` + 文件、本地目录校验。
-- **未实现**：zip/git/URL 输入、Claude marketplace、APM/OpenAPM、HTTP 服务/DB/UI、Agent 连接与密钥库、运行/测试编排、apkg 集成、pi-web 服务凭证改造。
-- **不要假设**文档中的规划 API、数据表、连接器已经存在。
+- **Phase 0**：项目目录、交接文档、CLI 入站导入第一版。
+- **Phase 1**：目录/zip 输入（安全解包）、`claude-plugin` / `agent-skill` / `agents-md` / `mcp-config` / `mcp-registry` / `apm` / `internal-bundle` 适配器、Claude marketplace 本地批量导入（CLI）、确定性 bundle 校验器、非 SemVer 对齐、24+ 测试。
+- **Phase 2**：SQLite 存储（`node:sqlite`）、内容寻址制品库、Secret Vault（AES-256-GCM，`AGENTHUB_MASTER_KEY`）、HTTP API（导入/包目录/版本/文件/校验/发布/导出、连接 CRUD/测试、审计）、静态 Web 工作台（`public/`）。
+- **Phase 3**：`PiWebConnector`（嵌入通道 MVP）+ `FakeConnector`；Run 编排、归一化事件、SSE 流与取消；Test Spec/断言/测试套件执行；Agent 修复建议与应用新版本；真实 pi-web 尚未验证（用模拟 pi-web HTTP 服务测试）。
+- **未实现**：Phase 4（多实例同步/离线镜像、A2A、OCI/签名/SBOM）；pi-web 受限服务凭证/测试工作区（需用户批准改 pi-web）；git/URL 远程导入；marketplace 服务端批量 API；`.apkg` CLI 集成；完整 RBAC（当前仅可选 `AGENTHUB_API_TOKEN`）；deep integration with real VM。
+- **git**：`main` = Phase 0 基线（`eb30d68`）；当前开发分支 `dev`。写操作只在 `agenthub` 本仓库内进行。
+- **测试**：`npm test` 40 项通过；`npm run typecheck` 通过。
 
 ## 常用命令
 
@@ -32,6 +35,12 @@ npm test
 npm run cli -- detect <sourceDir>
 npm run cli -- import <sourceDir> --out <outDir> [--dry-run] [--json] [--strict] [--force]
 npm run cli -- validate <outDir>
+npm run cli -- serve [--port 8791] [--data ./data] [--host 127.0.0.1]
+
+# 环境变量：
+#   AGENTHUB_MASTER_KEY=...   连接 API Key 加密主密钥（必填才能保存 Key）
+#   AGENTHUB_API_TOKEN=...    保护 /api/v1/*（/health 公开）
+#   AGENTHUB_IMPORT_ROOTS=... 允许 HTTP 目录导入的根路径（逗号分隔；默认禁用）
 ```
 
 - Node 22+；`npm test` 用 `node --experimental-strip-types --test`。
@@ -47,6 +56,17 @@ npm run cli -- validate <outDir>
 - 名称/版本/标签规则对齐 pi-web：`lib/project-config-bundle.ts`、`lib/bundle-package-id.ts`（见 `pi-web-110`）。
 - 错误分两类：格式不可导入用 `ImportError`（带 findings）；单个条目不合法用报告 findings + 跳过/标记，不中断整个导入。
 - 报告里的路径用 POSIX 相对路径。
+
+## 代码地图（新增）
+
+- `src/importer/`：`directory.ts` 目录门面、`zip.ts` 安全解包、`adapters/` 各格式、`batch.ts` marketplace 结果类型。
+- `src/validators/bundle.ts`：确定性校验器；`loadBundleFromDirectory()`、`validateBundleDraft()`。
+- `src/storage/store.ts`（SQLite schema + CRUD）、`storage/artifacts.ts`（sha256 内容地址、zip 导出）。
+- `src/vault/secrets.ts`：AES-256-GCM；**不要**在日志/响应/测试里打印明文 Key。
+- `src/connectors/piweb.ts`：`/api/embed/auth` → `/api/agent/new` (`ensure_session`) → 先订阅 `/events` SSE → `/prompt`；遇到 `extension_ui_request` 按 `uiPolicy` 处理；超时/取消发 `abort`。
+- `src/connectors/fake.ts`：测试/演示用；服务须 `allowFakeConnector` 才接受 `kind: "fake"`。
+- `src/services/hub.ts`：所有业务编排（导入预览/应用、包版本、连接/密钥、Run/测试/Fix/审计）。HTTP 路由只做参数解析与错误映射。
+- `src/server/app.ts`：Node http 路由 + SSE + `public/` 静态文件；`startServer()` 返回 `{url, hub, close}`。
 
 ## 与相邻项目的边界（非常重要）
 
@@ -72,12 +92,11 @@ npm run cli -- validate <outDir>
 
 ## 下一步（按 `docs/04-roadmap.md`）
 
-最近的高价值工作：
-
-1. 导入管道补齐 zip/git 输入、streaming/大小限制、重复条目与大小上限测试；补 CLI 端到端测试。
-2. 引入 `bundle-v4` 草案 schema 的正式校验（目前 `source` 字段仅 AgentHUB 写入）；明确 APM/OpenAPM 与 Claude marketplace 映射。
-3. 设计并实现 AgentHUB 服务骨架（建议先只读 `GET /health` + imports API），再决定 SQLite/Postgres 存储。
-4. 写 `PiWebConnector` 前先确认接入 pi-web 的凭证方案：MVP 走 `/api/embed/auth`，长期建议给 pi-web 加受限服务凭证（需要用户授权改 pi-web）。
+1. **真实 pi-web 验证（最重要）**：在用户提供的测试 VM/pi-web 实例上配置嵌入产品 + 专用项目，验证 `PiWebConnector` 全链路（token 交换、SSE、取消、UI 请求策略），修复与真实事件/响应形状的差异。不要把真实 Key 写入测试或仓库。
+2. **pi-web 服务凭证路线**：向用户提出具体 pi-web 改造（scoped service token / 测试工作区准备 / 受控 bundleSelection）；获批后在 pi-web 独立分支/worktree 实施。
+3. **Phase 4 / 工程补齐**：git/URL 受控导入、marketplace 服务端批量 API、`.apkg` CLI 集成（`apkg-publisher pack`）、多实例同步/离线快照、A2A、OCI/签名/SBOM 评估。
+4. **安全/运维**：生产部署加固（反向代理/TLS/网络 ACL）、完整 RBAC/用户体系、审计保留/脱敏、限流/指标、大文件/并发边界测试。
+5. 保持 `npm run typecheck` + `npm test` 绿色；每个契约变化同步 docs 与 ADR。
 
 ## 完成定义（DoD）
 
