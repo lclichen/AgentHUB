@@ -1,0 +1,23 @@
+{
+  "name": "agenthub",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AgentHUB — internal Agent configuration bundle registry, external-format importer and Agent validation workbench",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --no-warnings=ExperimentalWarning --test --test-timeout=60000 test/*.test.ts",
+    "cli": "node --experimental-strip-types --no-warnings=ExperimentalWarning src/cli.ts"
+  },
+  "dependencies": {
+    "js-yaml": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^22.20.0",
+    "typescript": "^5.9.3"
+  }
+}
