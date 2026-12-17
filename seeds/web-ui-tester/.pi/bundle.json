@@ -1,0 +1,34 @@
+{
+  "name": "web-ui-tester",
+  "title": "Web 界面测试助手",
+  "description": "以真实用户视角黑盒测试 Web 前端：模拟点击、输入、滚动与导航，结合截图和只读 DOM 验证功能、交互反馈、布局样式，定位并复现页面 Bug，输出测试报告。",
+  "version": "1.0.0",
+  "channel": "stable",
+  "installTarget": "slot",
+  "tags": [
+    "web",
+    "ui",
+    "browser",
+    "testing",
+    "qa",
+    "gui",
+    "frontend",
+    "测试",
+    "前端",
+    "浏览器",
+    "界面测试",
+    "验收"
+  ],
+  "whenToUse": "当你需要测试一个网页或前端功能、验证 UI 交互与视觉表现、复现页面 bug，或只给了一个 URL 想让人工验收式测试时使用。",
+  "prompts": [
+    "帮我测试这个页面的登录、导航和表单提交流程并输出报告",
+    "复现这个前端页面的布局/交互问题并截图记录",
+    "对本地开发地址做一次黑盒 UI 验收测试"
+  ],
+  "source": {
+    "format": "zcode-plugin",
+    "originalName": "browser-use/web-gui-tester",
+    "originalVersion": "0.5.3",
+    "uri": "zcode-plugins-official/browser-use@0.5.3"
+  }
+}

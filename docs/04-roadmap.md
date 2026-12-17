@@ -1,7 +1,7 @@
 # AgentHUB 路线图与状态
 
 > 更新：2026-12-17。完成后请更新本文件（勾选 + 日期 + 对应提交/测试），不要只改代码。
-> 2026-12-17 本次实施：Phase 0–3 MVP 已落地并通过 40 个测试 + `tsc --noEmit`；剩余项见各阶段 unchecked。
+> 2026-12-17 本次实施：Phase 0–3 MVP 已落地并通过 42 个测试 + `tsc --noEmit`；剩余项见各阶段 unchecked。
 
 ## 总览
 
@@ -84,6 +84,16 @@ Phase 3 尚未完成：
 - [ ] Agent 修复的 `custom` UI 响应协议（需按 pi-web `custom_ui_result` 形状设计）与修复运行事件可在 UI 查看（当前修复直接调用连接器，不写入 Run 事件流）。
 - [ ] 测试隔离：连接到嵌入项目/沙盒容器的自动准备与清理、运行后产物归档（当前依赖项目预置，测试期间不改项目）。
 
+## 追加：内置种子包与 Agent 搜索（2026-12-17）
+
+- [x] `seeds/` 内置 7 个示例配置包：`office-presentations`（PPT）、`office-spreadsheets`（Excel）、`office-documents`（Word）、`pdf-toolkit`、`skill-creator`、`web-ui-tester`、`bundle-reviewer`；来源为 ZCode 官方插件技能（Apache-2.0/MIT，保留 LICENSE/SOURCE 说明）与 AgentHUB 自建。
+- [x] `HubService.seedBuiltins()`：启动时幂等导入并发布种子包（不覆盖已有 `name@version`）；`startServer` 默认自动执行。
+- [x] 搜索增强：`GET /api/v1/search?q=&tag=&status=&limit=`（别名 `GET /api/v1/packages/search`），匹配 name/title/tags/skills/whenToUse/description/prompts/source 并加权排序，支持中文短语 bigram 兜底；列表返回 whenToUse/prompts/skills/source/score。
+- [x] Web 工作台：配置包目录接入搜索、快捷关键词（PPT/Excel/PDF/Web 测试/配置包检查）与丰富结果卡片。
+- [x] `docs/05-webui-integration.md`：WebUI（pi-web）接入 AgentHUB 的拓扑、API、BFF 代理代码示例、下载/导入步骤、安全注意。
+- [ ] pi-web 侧真正实现 BFF 代理 + Agents 管理搜索/导入 UI（需用户确认后在 `pi-web-110` 实施）。
+- [ ] rocky 真实环境联调（AgentHUB 本地或 VM + SSH 反向隧道/部署）。
+
 ## Phase 4 — 远期（未开始）
 
 - [ ] 多 WebUI 实例同步/镜像与离线快照（只同步已发布版本/元数据，不解密 `.apkg`）。
@@ -94,7 +104,7 @@ Phase 3 尚未完成：
 ## 本次验证记录（2026-12-17）
 
 - `npm run typecheck`：通过。
-- `npm test`：40 个测试全过（Phase 0 原有测试 + Phase 1 导入/校验 + Phase 2/3 连接器/服务/HTTP/断言/CLI zip）。
+- `npm test`：42 个测试全过（Phase 0 原有测试 + Phase 1 导入/校验 + Phase 2/3 连接器/服务/HTTP/断言/CLI zip）。
 - 模拟 pi-web HTTP 服务覆盖了 `PiWebConnector` 的 token 交换、SSE、prompt、tool、UI 策略、错误与 cancel。
 - **没有**连接真实 pi-web 实例或真实平台 API Key；没有修改 `pi-web-110`/`pi-web-0851`/`apkg-publisher`/`sandbox-platform` 等兄弟仓库。
 - git：`main` = Phase 0 基线 `eb30d68`；`dev` 分支包含本次 Phase 1–3 实施提交。

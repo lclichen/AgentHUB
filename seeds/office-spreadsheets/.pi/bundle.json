@@ -1,0 +1,38 @@
+{
+  "name": "office-spreadsheets",
+  "title": "电子表格分析（Excel）",
+  "description": "创建、编辑、分析 Excel / XLSX / CSV / TSV 工作簿：数据清洗、汇总、透视、图表、财务模型与格式转换，输出可交付的电子表格或 CSV/JSON 报表。",
+  "version": "1.0.0",
+  "channel": "stable",
+  "installTarget": "slot",
+  "tags": [
+    "excel",
+    "xlsx",
+    "csv",
+    "spreadsheet",
+    "data",
+    "analysis",
+    "office",
+    "电子表格",
+    "表格",
+    "数据分析",
+    "报表",
+    "财务"
+  ],
+  "whenToUse": "当你需要创建或修改 Excel/XLSX/CSV 表格、分析数据、制作报表或财务模型、清洗/合并/透视表格、转换表格格式时使用。",
+  "prompts": [
+    "把这份 CSV 数据整理成带图表和汇总页的 Excel 报表",
+    "分析这份工作簿的数据质量并修复格式/公式问题",
+    "把这份数据做成财务模型，标出关键假设与结论",
+    "把 Excel 转成 CSV/JSON 或生成数据透视汇总"
+  ],
+  "source": {
+    "format": "zcode-plugin",
+    "originalName": "spreadsheets/xlsx",
+    "originalVersion": "0.2.10",
+    "uri": "zcode-plugins-official/spreadsheets@0.2.10"
+  },
+  "dependencies": [
+    "python>=3.9"
+  ]
+}

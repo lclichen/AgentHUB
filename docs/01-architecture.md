@@ -216,10 +216,11 @@ agenthub/
 - `src/services/hub.ts`：业务编排（导入 preview/stage/apply、包版本/发布/导出、连接/密钥、Run 事件/SSE/取消、测试套件/结果、修复提案/应用、审计）。
 - `src/server/app.ts` + `public/`：HTTP API + SSE + 可选 Bearer Token + 静态工作台。
 - `src/cli.ts`：`import`（目录/zip）、`import-marketplace`、`detect`、`validate`、`serve`。
+- `seeds/`：7 个内置种子配置包，`startServer` 启动时通过 `hub.seedBuiltins()` 幂等发布；`HubService.searchPackages()` 提供加权搜索。
 
 实际 API 路由（与 §5 草案的差异）：
 
-- 已实现：`GET /health`；`GET/POST /api/v1/imports`；`GET /api/v1/imports/:id`；`POST /api/v1/imports/:id/apply|discard`；`DELETE /api/v1/imports/:id`；`GET /api/v1/packages`、`GET /api/v1/packages/:name`、`GET .../versions/:version`、`GET .../files/*`、`POST .../validate|publish|deprecate`、`GET .../export`；`POST /api/v1/exports`；`GET/POST /api/v1/connections`、`GET/PATCH/DELETE /api/v1/connections/:id`、`POST .../test`；`GET/POST /api/v1/runs`、`GET /api/v1/runs/:id`、`GET .../events`、`POST .../cancel`、`GET .../results`；`GET/POST /api/v1/test-suites`、`GET /api/v1/test-suites/:id`、`POST .../runs`；`GET/POST /api/v1/packages/:name/versions/:version/fix-proposals`、`GET/POST /api/v1/fix-proposals/:id[/apply]`；`GET /api/v1/audit`。
+- 已实现：`GET /health`；`GET /api/v1/search`（别名 `/api/v1/packages/search`）；`GET/POST /api/v1/imports`；`GET /api/v1/imports/:id`；`POST /api/v1/imports/:id/apply|discard`；`DELETE /api/v1/imports/:id`；`GET /api/v1/packages`、`GET /api/v1/packages/:name`、`GET .../versions/:version`、`GET .../files/*`、`POST .../validate|publish|deprecate`、`GET .../export`；`POST /api/v1/exports`；`GET/POST /api/v1/connections`、`GET/PATCH/DELETE /api/v1/connections/:id`、`POST .../test`；`GET/POST /api/v1/runs`、`GET /api/v1/runs/:id`、`GET .../events`、`POST .../cancel`、`GET .../results`；`GET/POST /api/v1/test-suites`、`GET /api/v1/test-suites/:id`、`POST .../runs`；`GET/POST /api/v1/packages/:name/versions/:version/fix-proposals`、`GET/POST /api/v1/fix-proposals/:id[/apply]`；`GET /api/v1/audit`。
 - 未实现：独立 `/api/v1/validations` 资源、`POST /api/v1/imports` 的 marketplace 批量（仅 CLI）、`/api/v1/runs/:id/events` 的 Last-Event-ID 请求头回放（当前全量回放 + 客户端 seq 去重）、`.apkg` 打包、RBAC 角色、多实例同步。
 
 存储：当前用单进程 `node:sqlite`（WAL）+ 本地内容寻址目录；迁移 PostgreSQL/对象存储的接口抽象尚未做，但表结构避免方言特性、digest/artifactRef 可迁移。

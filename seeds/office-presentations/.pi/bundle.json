@@ -1,0 +1,37 @@
+{
+  "name": "office-presentations",
+  "title": "演示文稿设计（PPT）",
+  "description": "制作、编辑、排版、审阅和导出 PPT / 演示文稿：从大纲或文档生成幻灯片、改版现有 .pptx、提取结构与文本、渲染为 PDF 或逐页 PNG 预览。适合工作汇报、路演、课件、客户方案等做PPT场景。",
+  "version": "1.0.0",
+  "channel": "stable",
+  "installTarget": "slot",
+  "tags": [
+    "ppt",
+    "pptx",
+    "slides",
+    "presentation",
+    "deck",
+    "office",
+    "演示文稿",
+    "幻灯片",
+    "汇报",
+    "路演",
+    "课件"
+  ],
+  "whenToUse": "当你需要制作或修改 PPT / 演示文稿 / 幻灯片，或把文档/大纲转成演示稿、把 PPT 导出 PDF/图片、做版式与视觉审查时使用。",
+  "prompts": [
+    "帮我根据这份大纲制作一份专业的 PPT（幻灯片）",
+    "把这份 PPT 重新排版并导出为 PDF 或图片",
+    "检查这份演示文稿的版式、配色和内容结构并给出修改建议",
+    "从这份 Word/PDF 文档提炼要点，做成一份 10 页汇报 PPT"
+  ],
+  "source": {
+    "format": "zcode-plugin",
+    "originalName": "presentations/pptx",
+    "originalVersion": "0.2.10",
+    "uri": "zcode-plugins-official/presentations@0.2.10"
+  },
+  "dependencies": [
+    "python>=3.9"
+  ]
+}

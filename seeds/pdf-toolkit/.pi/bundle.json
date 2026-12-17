@@ -1,0 +1,40 @@
+{
+  "name": "pdf-toolkit",
+  "title": "PDF 制作与处理",
+  "description": "专业 PDF 工具箱：生成报告、简历、海报、学术论文与封面，HTML/Office/LaTeX 转 PDF，以及 PDF 转图片/文本/表格、合并、拆分、表单填写与质量检查。",
+  "version": "1.0.0",
+  "channel": "stable",
+  "installTarget": "slot",
+  "tags": [
+    "pdf",
+    "convert",
+    "report",
+    "resume",
+    "poster",
+    "latex",
+    "office",
+    "转换",
+    "报告",
+    "简历",
+    "海报",
+    "合并",
+    "拆分",
+    "表单"
+  ],
+  "whenToUse": "当你需要把文件转换/导出为 PDF、制作报告/简历/海报/论文，或读取、合并、拆分、填写、检查 PDF 时使用。",
+  "prompts": [
+    "把这份 Word/PPT/Excel 文档转换并导出为 PDF",
+    "根据这些内容制作一份排版专业的 PDF 报告或简历",
+    "把这份 PDF 提取文本/表格，或按页拆分成多个文件",
+    "检查这份 PDF 的版式、字体与分页并给出修正建议"
+  ],
+  "source": {
+    "format": "zcode-plugin",
+    "originalName": "pdf/pdf",
+    "originalVersion": "0.2.11",
+    "uri": "zcode-plugins-official/pdf@0.2.11"
+  },
+  "dependencies": [
+    "python>=3.9"
+  ]
+}

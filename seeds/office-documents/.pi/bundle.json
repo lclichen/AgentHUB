@@ -1,0 +1,39 @@
+{
+  "name": "office-documents",
+  "title": "Word 文档写作（DOCX）",
+  "description": "创建、编辑、排版、审阅和批注 Word / DOCX 文档：报告、合同、简历、公文、学术与文案写作，支持目录、页眉页脚、批注、图表与格式检查，可导出 PDF。",
+  "version": "1.0.0",
+  "channel": "stable",
+  "installTarget": "slot",
+  "tags": [
+    "word",
+    "docx",
+    "document",
+    "writing",
+    "report",
+    "office",
+    "文档",
+    "报告",
+    "合同",
+    "简历",
+    "公文",
+    "排版",
+    "写作"
+  ],
+  "whenToUse": "当你需要创建或修改 Word/DOCX 文档、撰写报告/合同/简历/公文、调整版式与目录、添加批注或做文档质量检查时使用。",
+  "prompts": [
+    "帮我根据这些要点写一份结构清晰的 Word 报告",
+    "修改这份合同/文档的格式并检查错漏与批注",
+    "把这份材料整理成正式公文或简历",
+    "检查这份文档的排版、目录、页眉页脚并导出 PDF"
+  ],
+  "source": {
+    "format": "zcode-plugin",
+    "originalName": "documents/docx",
+    "originalVersion": "0.2.10",
+    "uri": "zcode-plugins-official/documents@0.2.10"
+  },
+  "dependencies": [
+    "python>=3.9"
+  ]
+}

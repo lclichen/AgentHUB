@@ -23,7 +23,8 @@
 - **Phase 3**：`PiWebConnector`（嵌入通道 MVP）+ `FakeConnector`；Run 编排、归一化事件、SSE 流与取消；Test Spec/断言/测试套件执行；Agent 修复建议与应用新版本；真实 pi-web 尚未验证（用模拟 pi-web HTTP 服务测试）。
 - **未实现**：Phase 4（多实例同步/离线镜像、A2A、OCI/签名/SBOM）；pi-web 受限服务凭证/测试工作区（需用户批准改 pi-web）；git/URL 远程导入；marketplace 服务端批量 API；`.apkg` CLI 集成；完整 RBAC（当前仅可选 `AGENTHUB_API_TOKEN`）；deep integration with real VM。
 - **git**：`main` = Phase 0 基线（`eb30d68`）；当前开发分支 `dev`。写操作只在 `agenthub` 本仓库内进行。
-- **测试**：`npm test` 40 项通过；`npm run typecheck` 通过。
+- **内置种子包/搜索（2026-12-17 追加）**：`seeds/` 下 7 个内置 bundle（office-presentations/office-spreadsheets/office-documents/pdf-toolkit/skill-creator/web-ui-tester/bundle-reviewer），`startServer` 启动时调用 `hub.seedBuiltins()` 幂等导入并发布；`GET /api/v1/search?q=`（别名 `/api/v1/packages/search`）带权重排序与中文短语兜底；工作台配置包目录接入搜索。详见 `docs/05-webui-integration.md`。
+- **测试**：`npm test` 42 项通过；`npm run typecheck` 通过。
 
 ## 常用命令
 
@@ -66,7 +67,9 @@ npm run cli -- serve [--port 8791] [--data ./data] [--host 127.0.0.1]
 - `src/connectors/piweb.ts`：`/api/embed/auth` → `/api/agent/new` (`ensure_session`) → 先订阅 `/events` SSE → `/prompt`；遇到 `extension_ui_request` 按 `uiPolicy` 处理；超时/取消发 `abort`。
 - `src/connectors/fake.ts`：测试/演示用；服务须 `allowFakeConnector` 才接受 `kind: "fake"`。
 - `src/services/hub.ts`：所有业务编排（导入预览/应用、包版本、连接/密钥、Run/测试/Fix/审计）。HTTP 路由只做参数解析与错误映射。
-- `src/server/app.ts`：Node http 路由 + SSE + `public/` 静态文件；`startServer()` 返回 `{url, hub, close}`。
+- `src/server/app.ts`：Node http 路由 + SSE + `public/` 静态文件；`startServer()` 返回 `{url, hub, close}` 并默认 `seedBuiltins()`（`seedBuiltins: false` 可关闭）。
+- `seeds/`：内置种子配置包源目录（直接被 `seedBuiltins` 读取）；来源/许可见 `seeds/SOURCES.md`；新增种子只需放一个规范 bundle 目录并确保确定性校验通过。
+- WebUI 对接：`docs/05-webui-integration.md`（搜索 API、BFF 代理示例、导入步骤、网络拓扑）。
 
 ## 与相邻项目的边界（非常重要）
 

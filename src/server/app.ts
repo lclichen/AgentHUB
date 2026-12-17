@@ -11,6 +11,8 @@ export interface HubServerOptions extends HubServiceOptions {
   port?: number;
   host?: string;
   apiToken?: string;
+  /** Seed the repository `seeds/` bundle catalog on startup (default true). */
+  seedBuiltins?: boolean;
 }
 
 export interface RunningHubServer {
@@ -198,6 +200,21 @@ function buildRoutes(): Route[] {
   });
 
   // ------------------------------------------------------------ packages
+  const searchHandler: RouteHandler = (req, res, _m, _a, hub) => {
+    const query = new URL(req.url ?? "/", "http://localhost").searchParams;
+    sendJson(
+      res,
+      200,
+      hub.searchPackages({
+        q: query.get("q") ?? undefined,
+        tag: query.get("tag") ?? undefined,
+        status: query.get("status") ?? undefined,
+        limit: Number(query.get("limit") ?? 20),
+      }),
+    );
+  };
+  add("GET", /^\/api\/v1\/search$/, searchHandler);
+  add("GET", /^\/api\/v1\/packages\/search$/, searchHandler);
   add("GET", /^\/api\/v1\/packages$/, (req, res, _m, _a, hub) => {
     const query = new URL(req.url ?? "/", "http://localhost").searchParams;
     sendJson(res, 200, {
@@ -419,6 +436,15 @@ export async function startServer(options: HubServerOptions): Promise<RunningHub
     ...options,
     ...(options.allowedImportRoots ? {} : { allowedImportRoots: envImportRoots }),
   });
+  if (options.seedBuiltins !== false) {
+    const seeded = hub.seedBuiltins();
+    if (seeded.loaded.length > 0) {
+      console.log(`[agenthub] seeded ${seeded.loaded.length} built-in bundle(s)`);
+    }
+    for (const failed of seeded.failed) {
+      console.warn(`[agenthub] built-in seed failed (${failed.dir}): ${failed.error}`);
+    }
+  }
   const apiToken = options.apiToken ?? process.env.AGENTHUB_API_TOKEN ?? "";
 
   const server = createServer(async (req, res) => {

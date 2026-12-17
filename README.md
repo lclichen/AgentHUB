@@ -40,7 +40,8 @@ AgentHUB 自身承担：
 - **Web 工作台**（`public/`：原生 HTML/CSS/JS，无构建步骤）
   - 配置包目录/详情/文件预览/校验/发布/导出/修复建议
   - 导入上传与预览、连接管理、运行与测试套件、事件日志、审计
-- 40 个测试 + `tsc --noEmit` 通过；`main` 为 Phase 0 基线提交，`dev` 为当前开发分支。
+- **内置种子配置包与搜索**：启动时自动从 `seeds/` 导入 7 个内置 Agent 配置包（PPT/Excel/Word/PDF 来自 ZCode 官方技能，另有 skill-creator、web-ui-tester、bundle-reviewer）；`GET /api/v1/search?q=...` 支持中英文排序检索（同时别名 `/api/v1/packages/search`），工作台带快捷搜索。
+- 42 个测试 + `tsc --noEmit` 通过；`main` 为 Phase 0 基线提交，`dev` 为当前开发分支。
 
 **尚未实现 / 明确限制**：
 
@@ -88,6 +89,7 @@ AGENTHUB_MASTER_KEY="至少8位的随机串" npm run serve
 | [docs/02-import-contract.md](./docs/02-import-contract.md) | 外部格式 → 内部格式映射、ImportReport、路径规则与已知缺口 |
 | [docs/03-agent-integration.md](./docs/03-agent-integration.md) | 接入 Agent WebUI：连接模型、pi-web 鉴权/调用流程、测试工作流与安全边界 |
 | [docs/04-roadmap.md](./docs/04-roadmap.md) | 阶段计划、完成状态、剩余任务 |
+| [docs/05-webui-integration.md](./docs/05-webui-integration.md) | **WebUI（pi-web）接入 AgentHUB 的说明**：拓扑、搜索 API、BFF 代理示例、导入步骤与安全注意 |
 | [docs/decisions/](./docs/decisions/) | 架构决策记录（ADR）与后续决策记录 |
 | [schemas/](./schemas/) | 雏形 JSON Schema（v4 草案、ImportReport、test spec） |
 
@@ -97,7 +99,7 @@ AGENTHUB_MASTER_KEY="至少8位的随机串" npm run serve
 agenthub/
   AGENTS.md / README.md
   public/                    工作台静态页面（index.html / app.js / styles.css）
-  docs/                      设计、契约、项目地图、路线图、ADR
+  docs/                      设计、契约、项目地图、路线图、ADR、WebUI 接入说明
   schemas/                   JSON Schema 草案
   src/
     cli.ts                   CLI 入口（import / marketplace / validate / serve）
@@ -113,7 +115,8 @@ agenthub/
     tests/                   断言引擎、测试套件执行器
     services/hub.ts          业务编排（导入/包/连接/运行/测试/修复/审计）
     server/app.ts            HTTP API + SSE + 静态工作台服务
-  test/                      node:test 测试（40 个）
+  seeds/                     内置种子配置包（7 个，含 ZCode 官方 Office/PDF 技能与自建检查助手）
+  test/                      node:test 测试（42 个）
 ```
 
 ## 相关项目（相对路径）

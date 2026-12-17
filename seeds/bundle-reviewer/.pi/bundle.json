@@ -1,0 +1,31 @@
+{
+  "name": "bundle-reviewer",
+  "title": "Agent 配置包检查与修复",
+  "description": "内置的配置包检查助手：审查 pi-web / AgentHUB 配置包声明与文件布局，定位 .pi/bundle.json、SKILL.md、MCP、路径安全与凭据问题，给出最小修复并复验校验结果。",
+  "version": "1.0.0",
+  "channel": "stable",
+  "installTarget": "slot",
+  "tags": [
+    "bundle",
+    "review",
+    "lint",
+    "validate",
+    "fix",
+    "agent",
+    "配置包",
+    "检查",
+    "修复",
+    "校验"
+  ],
+  "whenToUse": "当用户需要检查配置包是否符合 pi-web/AgentHUB 规范、解释或修复校验错误、规范化外部插件包、或审查包内技能/MCP/路径安全时使用。",
+  "prompts": [
+    "检查这个配置包为什么校验失败，并给出最小修复",
+    "审查这个 Agent 包的结构、权限与 MCP 配置风险",
+    "把外部插件规范化成 pi-web 配置包并列出不兼容项"
+  ],
+  "source": {
+    "format": "agenthub-builtin",
+    "originalName": "bundle-reviewer",
+    "originalVersion": "1.0.0"
+  }
+}

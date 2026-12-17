@@ -1,0 +1,31 @@
+{
+  "name": "skill-creator",
+  "title": "技能设计助手",
+  "description": "创建、编辑与迭代 Agent Skill（SKILL.md）：从零编写技能、改进触发描述、设计评估用例并通过真实提示词检验效果，适合沉淀团队可复用工作流。",
+  "version": "1.0.0",
+  "channel": "stable",
+  "installTarget": "slot",
+  "tags": [
+    "skill",
+    "skill-creator",
+    "prompt",
+    "authoring",
+    "agent",
+    "技能",
+    "提示词",
+    "工作流",
+    "写作"
+  ],
+  "whenToUse": "当你需要从零创建或改进本地 Agent 技能（SKILL.md）、优化技能描述以提升触发准确率、或把重复流程沉淀为可复用技能时使用。",
+  "prompts": [
+    "帮我把这套重复流程做成一个可复用的 SKILL.md 技能",
+    "检查我的 SKILL.md 描述是否容易被正确触发并改进",
+    "为这个技能设计 3 个测试提示词并评估输出"
+  ],
+  "source": {
+    "format": "zcode-plugin",
+    "originalName": "skill-creator/skill-creator",
+    "originalVersion": "0.1.0",
+    "uri": "zcode-plugins-official/skill-creator@0.1.0"
+  }
+}

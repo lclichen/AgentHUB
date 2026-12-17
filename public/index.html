@@ -33,8 +33,17 @@
     <main>
       <section id="tab-packages" class="panel active">
         <div class="toolbar">
-          <input id="package-search" type="search" placeholder="搜索名称、标题、描述、标签" />
-          <button id="package-refresh" class="btn" type="button">刷新</button>
+          <input id="package-search" type="search" placeholder="搜索 Agent：PPT、Excel、PDF、Web 测试、配置包检查…" />
+          <button id="package-refresh" class="btn" type="button">搜索 / 刷新</button>
+        </div>
+        <div class="row suggestions" id="search-suggestions">
+          <span class="muted small">试试：</span>
+          <button class="btn" type="button" data-query="PPT">PPT</button>
+          <button class="btn" type="button" data-query="Excel">Excel</button>
+          <button class="btn" type="button" data-query="PDF">PDF</button>
+          <button class="btn" type="button" data-query="Web 测试">Web 测试</button>
+          <button class="btn" type="button" data-query="配置包检查">配置包检查</button>
+          <button class="btn" type="button" data-query="">全部</button>
         </div>
         <div class="split">
           <div class="card list-card">

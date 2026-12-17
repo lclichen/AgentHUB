@@ -116,12 +116,16 @@ function renderIssues(validation) {
 
 // ------------------------------------------------------------ packages
 async function loadPackages() {
-  const q = encodeURIComponent($("#package-search").value.trim());
-  const payload = await api(`/api/v1/packages${q ? `?q=${q}` : ""}`);
-  state.packages = payload.packages || [];
+  const q = $("#package-search").value.trim();
+  const payload = q
+    ? await api(`/api/v1/search?q=${encodeURIComponent(q)}&limit=50`)
+    : await api("/api/v1/packages");
+  state.packages = payload.items || payload.packages || [];
   const list = $("#package-list");
   if (state.packages.length === 0) {
-    list.innerHTML = `<p class="muted">暂无配置包。先到“导入”页上传一个 zip。</p>`;
+    list.innerHTML = q
+      ? `<p class="muted">没有匹配 “${esc(q)}” 的 Agent 配置包，换个关键词试试。</p>`
+      : `<p class="muted">暂无配置包。先到“导入”页上传一个 zip。</p>`;
     return;
   }
   list.innerHTML = state.packages
@@ -129,8 +133,11 @@ async function loadPackages() {
       (pkg) => `
       <div class="item${state.selectedPackage === pkg.name ? " selected" : ""}" data-pkg="${esc(pkg.name)}">
         <div class="title"><span>${esc(pkg.title)}</span><span class="badge">${esc(pkg.latestVersion || "-")}</span></div>
-        <div class="meta">${esc(pkg.name)} · ${pkg.versionCount} 个版本${pkg.tags?.length ? ` · ${pkg.tags.map(esc).join(", ")}` : ""}</div>
+        <div class="meta">${esc(pkg.name)} · ${pkg.versionCount} 个版本${pkg.score ? ` · 匹配分 ${esc(pkg.score)}` : ""}${pkg.tags?.length ? ` · ${pkg.tags.map(esc).join(", ")}` : ""}</div>
         <div class="meta">${esc(pkg.description || "")}</div>
+        ${pkg.whenToUse ? `<div class="meta">适用：${esc(pkg.whenToUse)}</div>` : ""}
+        ${pkg.skills?.length ? `<div class="meta">技能：${pkg.skills.map(esc).join(", ")}</div>` : ""}
+        ${pkg.prompts?.length ? `<div class="meta">推荐提示：${esc(pkg.prompts[0])}${pkg.prompts.length > 1 ? ` 等 ${pkg.prompts.length} 条` : ""}</div>` : ""}
       </div>`,
     )
     .join("");
@@ -801,6 +808,12 @@ function init() {
   $$("#tabs .tab").forEach((button) => button.addEventListener("click", () => switchTab(button.dataset.tab)));
   $("#package-search").addEventListener("input", () => loadPackages().catch(showError));
   $("#package-refresh").addEventListener("click", () => loadPackages().catch(showError));
+  $$("#search-suggestions [data-query]").forEach((button) =>
+    button.addEventListener("click", () => {
+      $("#package-search").value = button.dataset.query || "";
+      loadPackages().catch(showError);
+    }),
+  );
   $("#import-upload").addEventListener("click", uploadImport);
   $("#connection-form").addEventListener("submit", createConnection);
   $("#run-form").addEventListener("submit", createRun);
