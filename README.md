@@ -91,7 +91,8 @@ AGENTHUB_MASTER_KEY="至少8位的随机串" AGENTHUB_PLATFORM_URL="http://127.0
 | [docs/02-import-contract.md](./docs/02-import-contract.md) | 外部格式 → 内部格式映射、ImportReport、路径规则与已知缺口 |
 | [docs/03-agent-integration.md](./docs/03-agent-integration.md) | 接入 Agent WebUI：连接模型、pi-web 鉴权/调用流程、测试工作流与安全边界 |
 | [docs/04-roadmap.md](./docs/04-roadmap.md) | 阶段计划、完成状态、剩余任务 |
-| [docs/05-webui-integration.md](./docs/05-webui-integration.md) | **WebUI（pi-web）接入 AgentHUB 的说明**：拓扑、搜索 API、BFF 代理示例、导入步骤与安全注意 |
+| [docs/05-webui-integration.md](./docs/05-webui-integration.md) | **WebUI（pi-web）接入 AgentHUB 的说明**：拓扑、认证/权限、搜索与发布 API、BFF 代理示例、导入步骤与安全注意 |
+| [docs/06-mcp-and-apkg-publishing.md](./docs/06-mcp-and-apkg-publishing.md) | **MCP 服务 + 发布 Skill/Agent + apkg 融合设计（提案）**：工具清单、身份方案、apkg release 边界与分阶段计划 |
 | [docs/decisions/](./docs/decisions/) | 架构决策记录（ADR）与后续决策记录 |
 | [schemas/](./schemas/) | 雏形 JSON Schema（v4 草案、ImportReport、test spec） |
 

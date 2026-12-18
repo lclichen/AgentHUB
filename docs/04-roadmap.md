@@ -105,6 +105,7 @@ Phase 3 尚未完成：
 - [x] 真实平台登录已在本机用 rocky 平台账号验证成功（通过 SSH 隧道连接 `<platform>/api/v1/auth/*`），AgentHUB 首页/详情页/登录页已在浏览器中走查。
 - [ ] 真实平台上的普通用户注册流程页面跳转（当前仅展示链接到平台首页）；平台侧“退出同时吊销平台 token”未做（只清本地会话）。
 - [ ] pi-web 侧内置 AgentHUB 搜索/发布入口（仍需在 pi-web 实施 BFF/UI）。
+- [ ] 发布链路下一步（设计见 `docs/06-mcp-and-apkg-publishing.md`）：AgentHUB MCP server（stdio→HTTP）、`agenthub-publisher` 发布 Skill/Agent、apkg release 管理员接口（调用 apkg-publisher serve，不暴露私钥）。
 
 ## Phase 4 — 远期（未开始）
 
