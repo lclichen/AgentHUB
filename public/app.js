@@ -1056,7 +1056,7 @@ async function renderLogin(params) {
       : "";
   view.innerHTML = `
     <div class="auth-card">
-      <span class="brand-mark">AH</span>
+      <img class="auth-logo" src="/logo-mark.png" alt="AgentHUB" width="256" height="256" />
       <h1>登录 AgentHUB</h1>
       <p>使用 Agent 平台账号登录，统一身份认证</p>
       ${
