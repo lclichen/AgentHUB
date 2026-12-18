@@ -2,7 +2,7 @@
 
 内部 **Agent 配置包枢纽 + Agent 接入验证工作台**。
 
-> 状态：**面向普通用户的 Agent 广场 + HTTP MCP 发布链路（2026-12-18）**：支持单/多独立身份平台登录与账号绑定、浏览/搜索/下载/安装/收藏 Agents 包；用户可发布普通明文 zip 或加密 APKG 包（服务端封装 `apkg-publisher`，加密包禁止明文导出）；HTTP MCP（`POST /mcp`）通过内置 `share_file` 链接校验/预览/发布；同时保留 Phase 1–3 的导入/连接/运行/测试/修复/审计管理台。Phase 4 与“pi-web 受限服务凭证”仍未实施，详见 [docs/04-roadmap.md](./docs/04-roadmap.md)。
+> 状态：**面向普通用户的 Agent 广场 + HTTP MCP 发布链路（2026-12-18）**：默认部署为**一个 WebUI ↔ 一个 AgentHUB（共同部署、复用该 WebUI 的平台身份）**，单/多独立身份平台登录与账号绑定为可选兼容；跨 AgentHUB 内容同步后置 Phase 4；支持浏览/搜索/下载/安装/收藏 Agents 包；用户可发布普通明文 zip 或加密 APKG 包（服务端封装 `apkg-publisher`，加密包禁止明文导出）；HTTP MCP（`POST /mcp`）通过内置 `share_file` 链接校验/预览/发布；同时保留 Phase 1–3 的导入/连接/运行/测试/修复/审计管理台。Phase 4 与“pi-web 受限服务凭证”仍未实施，详见 [docs/04-roadmap.md](./docs/04-roadmap.md)。
 > 接手开发前请先读 [AGENTS.md](./AGENTS.md) 和 [docs/00-project-map.md](./docs/00-project-map.md)。
 
 ## 定位
@@ -47,7 +47,7 @@ AgentHUB 自身承担：
 
 **尚未实现 / 明确限制**：
 
-- Phase 4：多 WebUI 实例同步/离线镜像、A2A 连接器、OCI/签名/SBOM。
+- Phase 4：多 AgentHUB 同步/离线镜像（当前按用户决定后置）、A2A 连接器、OCI/签名/SBOM。
 - pi-web 侧受限服务凭证与测试工作区准备（需要用户批准修改 pi-web；当前用嵌入通道）。
 - git/URL 远程导入（当前仅目录与 zip）；marketplace 的服务端批量 API（CLI 已有）；发布 Skill/发布 Agent 种子包（MCP 工具已就绪）；stdio MCP（按用户要求先做 HTTP）；完整 RBAC/多租户（当前按身份平台+`trustedAdmins`+可选服务 Token）。
 - 未对真实 pi-web 实例做端到端验证（连接器用模拟 pi-web HTTP 服务测试）；真实环境需用户提供测试 VM/URL 与 Key。

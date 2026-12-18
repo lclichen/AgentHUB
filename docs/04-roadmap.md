@@ -11,7 +11,7 @@
 | Phase 1 | 导入管道补全 + 确定性校验 + 规范 v4 草案 | **完成主体（路径/zip/适配器/校验器）；git/URL 与部分集成项未做** |
 | Phase 2 | AgentHUB 服务骨架、目录/版本/检索、连接与凭证库 | **完成 MVP（API/DB/UI/Vault/导出）；apkg 集成与完整 RBAC 未做** |
 | Phase 3 | 校验/修复工作流 + 运行测试编排 + 工作台 UI | **完成 MVP（假服务端验证；真实 pi-web 与服务凭证待做）** |
-| Phase 4 | 多 WebUI 同步/镜像、APM 等更多适配、OCI/签名/SBOM（远期） | 未开始 |
+| Phase 4 | 多 AgentHUB 同步/镜像（当前按用户决定后置）、APM 等更多适配、OCI/签名/SBOM（远期） | 未开始 |
 
 ## Phase 0 — 立项与第一版导入（2026-12-17，main `eb30d68`）
 
@@ -115,12 +115,13 @@ Phase 3 尚未完成：
 - [x] **share_file 上传**（`src/mcp/share-fetch.ts`）：只接受 `AGENTHUB_SHARE_ORIGINS` 白名单 origin 下的 `/api/share/<token>`，不跟随重定向、20s/200MB、错误不泄露 token；MCP 工具不接受 base64/本地路径。
 - [x] **Web UI**：登录页多身份平台选择；发布页包类型选择 + APKG 选项 + .apkg 上传/预览提示；详情页加密包展示/隐藏文件并下载 `.apkg`；个人中心身份绑定与 MCP 令牌管理。
 - [x] **测试**：`test/multi-provider.test.ts`（多平台隔离/信任/绑定/令牌）、`test/mcp-apkg.test.ts`（MCP 工具/share_file 安全/pack-on-publish/直接 .apkg/禁明文导出/类型锁定）；共 45 测试 + typecheck 通过。
+- [x] 拓扑决策：默认一个 WebUI ↔ 一个 AgentHUB 共同部署复用平台身份；多身份平台保留为可选；多 AgentHUB 内容同步后置 Phase 4（ADR `docs/decisions/0004-one-hub-per-webui.md`）；单平台部署下个人中心隐藏多平台绑定表单。
 - [x] 内置发布助手种子包 `seeds/agenthub-publisher/`（`agenthub-publish` SKILL.md：share_file → 工具校验/预览 → 用户确认 → 发布/加密包说明；种子共 8 个）。
 - [ ] WebUI 侧 BFF 自动注入 MCP 凭据尚未做；服务端 apkg-publisher 二进制已用临时身份实测 `pack`+`open` 往返一次，生产部署联调待做。
 
 ## Phase 4 — 远期（未开始）
 
-- [ ] 多 WebUI 实例同步/镜像与离线快照（只同步已发布版本/元数据，不解密 `.apkg`）。
+- [ ] 多 AgentHUB 实例同步/镜像与离线快照（2026-12-18 用户确认：后续 WebUI 与 AgentHUB 一一对应共同部署，跨 AgentHUB 内容同步以后再设计；只同步已发布版本/元数据，`.apkg` 不透明复制不解密，不同步 SQLite 数据目录/草稿/会话/审计）。
 - [ ] A2A 连接器（AgentCard `/.well-known/agent-card.json`）与目录元数据输入；OASF 兼容探索。
 - [ ] OCI 制品后端 / 签名（cosign/Sigstore）/ SBOM（CycloneDX/SPDX）/ 溯源（SLSA）评估。
 - [ ] Upstream 兼容检查：定期对照 Claude Plugin / Agent Skills / MCP Registry / APM 规范变化。

@@ -1278,7 +1278,7 @@ async function renderMe(params) {
       <div class="me-tools-grid">
         <section class="panel">
           <div class="panel-head"><h2 class="panel-title">绑定的身份平台</h2><span class="muted small">${identities.length} 个</span></div>
-          <p class="muted small">不同服务器上的 WebUI 可能连接不同的独立身份平台。把多个平台账号绑定到同一个 AgentHUB 账号后，无论从哪个平台登录，都会管理同一批 Agents 包、收藏和令牌。</p>
+          <p class="muted small">推荐部署为「一个 WebUI ↔ 一个 AgentHUB（共同部署）」并复用该平台的用户身份。仅当一个 AgentHUB 需要同时接入多个独立身份平台时，才需要在这里绑定多个平台账号；绑定后无论从哪个平台登录，都会管理同一批 Agents 包、收藏和令牌。</p>
           <div class="identity-list">
             ${identities.length
               ? identities
@@ -1291,18 +1291,20 @@ async function renderMe(params) {
                   .join("")
               : `<span class="muted small">暂无绑定记录</span>`}
           </div>
-          ${canManageIdentity
-            ? `<form id="link-identity-form" class="form-grid" style="margin-top:14px">
-                ${providerOptions || `<div class="issue warning">当前未配置可绑定的身份平台。</div>`}
-                <div class="form-grid two">
-                  <div class="field-wrap"><label>平台用户名</label><input name="username" type="text" autocomplete="username" placeholder="要绑定的平台用户名" /></div>
-                  <div class="field-wrap"><label>平台密码</label><input name="password" type="password" autocomplete="current-password" placeholder="平台密码（或改用 API Key）" /></div>
-                </div>
-                <div class="field-wrap"><label>平台 API Key（可选，替代用户名密码）</label><input name="apiKey" type="password" autocomplete="off" placeholder="sk_..." /></div>
-                <div id="link-error" class="form-error hidden"></div>
-                <div><button class="btn btn-primary" type="submit" ${providers.length ? "" : "disabled"}>绑定到当前账号</button></div>
-              </form>`
-            : `<div class="issue info">当前为本地/服务身份，不支持绑定平台账号。</div>`}
+          ${!canManageIdentity
+            ? `<div class="issue info">当前为本地/服务身份，不支持绑定平台账号。</div>`
+            : providers.length > 1
+              ? `<form id="link-identity-form" class="form-grid" style="margin-top:14px">
+                  ${providerOptions}
+                  <div class="form-grid two">
+                    <div class="field-wrap"><label>平台用户名</label><input name="username" type="text" autocomplete="username" placeholder="要绑定的平台用户名" /></div>
+                    <div class="field-wrap"><label>平台密码</label><input name="password" type="password" autocomplete="current-password" placeholder="平台密码（或改用 API Key）" /></div>
+                  </div>
+                  <div class="field-wrap"><label>平台 API Key（可选，替代用户名密码）</label><input name="apiKey" type="password" autocomplete="off" placeholder="sk_..." /></div>
+                  <div id="link-error" class="form-error hidden"></div>
+                  <div><button class="btn btn-primary" type="submit">绑定到当前账号</button></div>
+                </form>`
+              : `<div class="issue info" style="margin-top:12px">当前为单身份平台部署（WebUI 与 AgentHUB 一一对应）：直接复用该平台的用户身份，无需额外绑定多个平台。</div>`}
         </section>
 
         <section class="panel">

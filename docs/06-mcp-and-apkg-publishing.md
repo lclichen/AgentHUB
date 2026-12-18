@@ -278,3 +278,8 @@ PackageRelease {
 - 内置 `agenthub-publisher` 发布助手种子包已提供（`seeds/agenthub-publisher/`，技能 `agenthub-publish`；工作流：`share_file` → `validate`/`preview` → 用户确认 → `publish`）。仍需部署侧在 pi-web 配置 HTTP MCP 与用户凭据注入。
 - WebUI 侧自动按当前用户注入 MCP 凭据/代理（需 pi-web 侧实现；`docs/05` 已给出契约）。
 - `apkg-publisher` 真实二进制经 AgentHUB 的端到端自动化测试（单元测试用可注入假 backend；真实二进制需在部署环境手工/集成验证）。
+
+
+### 9.6 部署拓扑修订（2026-12-18 用户确认）
+
+后续 WebUI 与 AgentHUB 以**一一对应、共同部署**为主：每个 AgentHUB 复用自己 WebUI 所使用的平台身份，默认单平台配置即可；§9.1 所述多身份平台与账号绑定保留为可选兼容能力。多个 AgentHUB 之间的内容同步/镜像不纳入当前阶段，后置到路线图 Phase 4（见 `docs/decisions/0004-one-hub-per-webui.md`）。

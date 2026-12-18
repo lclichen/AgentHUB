@@ -551,7 +551,9 @@ async function agentHubUserCookie(platformApiKey: string): Promise<string> {
 
 ### 9.1 多身份平台（多个独立部署的 WebUI / 身份平台）
 
-AgentHUB 现在支持同时接入多个独立的身份平台（例如不同服务器上的 WebUI 各自连接自己的 sandbox-platform）。
+> **默认推荐拓扑（2026-12-18 用户确认）：一个 WebUI ↔ 一个 AgentHUB，共同部署并复用该 WebUI 的平台用户身份。** 此时只需旧的单平台 `AGENTHUB_PLATFORM_URL` / `AGENTHUB_PLATFORM_PUBLIC_URL`，不需要配置多 provider；跨 AgentHUB 的内容同步后置到 Phase 4。下面的多平台配置是可选兼容能力，用于“一个 AgentHUB 同时服务多个独立身份平台”的少数场景。详见 `docs/decisions/0004-one-hub-per-webui.md`。
+
+AgentHUB 支持同时接入多个独立的身份平台（例如不同服务器上的 WebUI 各自连接自己的 sandbox-platform）。
 
 **配置（二选一，设置后优先于旧的单平台变量）：**
 
@@ -673,3 +675,10 @@ AgentHUB 现在支持同时接入多个独立的身份平台（例如不同服�
 | `AGENTHUB_APKG_CUSTOMER` | 固定客户标识（`--buyer`；水印必需） |
 | `AGENTHUB_APKG_TOOL` | 可选客户运行版路径（`--apkg-tool`） |
 | `AGENTHUB_APKG_TIMEOUT_MS` | 打包超时，默认 300000 |
+
+
+### 9.6 推荐部署拓扑与后续同步
+
+- **一个 WebUI 对应一个 AgentHUB**（同机/同环境共同部署）：WebUI BFF 用当前用户的平台 API Key 调 `POST /api/v1/auth/exchange`（单平台可省略 `provider`）换会话；Agent 调 `/mcp` 用个人令牌或平台 API Key（单平台可省略 `X-Auth-Provider`）。用户身份即该 WebUI 的平台身份，无需账号绑定。
+- 每个 AgentHUB 独立维护自己的包、版本、统计、审计与 `data/`；不同 AgentHUB 之间暂不共享内容与用户。跨实例同步/镜像/离线快照留到 Phase 4 设计（优先只同步已发布版本与展示元数据，`.apkg` 作为不透明密文复制、不解密，不同步 SQLite 数据目录/草稿/会话/审计）。
+- 仅当确实需要“一个 AgentHUB 对应多个独立身份平台”时，使用 §9.1 的 `AGENTHUB_AUTH_PROVIDERS` 与账号绑定功能。
