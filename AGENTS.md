@@ -24,7 +24,8 @@
 - **未实现**：Phase 4（多实例同步/离线镜像、A2A、OCI/签名/SBOM）；pi-web 受限服务凭证/测试工作区（需用户批准改 pi-web）；git/URL 远程导入；marketplace 服务端批量 API；`.apkg` CLI 集成；完整 RBAC（当前仅可选 `AGENTHUB_API_TOKEN`）；deep integration with real VM。
 - **git**：`main` = Phase 0 基线（`eb30d68`）；当前开发分支 `dev`。写操作只在 `agenthub` 本仓库内进行。
 - **内置种子包/搜索（2026-12-17 追加）**：`seeds/` 下 7 个内置 bundle（office-presentations/office-spreadsheets/office-documents/pdf-toolkit/skill-creator/web-ui-tester/bundle-reviewer），`startServer` 启动时调用 `hub.seedBuiltins()` 幂等导入并发布；`GET /api/v1/search?q=`（别名 `/api/v1/packages/search`）带权重排序与中文短语兜底；工作台配置包目录接入搜索。详见 `docs/05-webui-integration.md`。
-- **测试**：`npm test` 42 项通过；`npm run typecheck` 通过。
+- **面向普通用户的 Agent 广场与平台身份认证（2026-12-18）**：登录改为代理 sandbox-platform `/api/v1/auth/login`（`src/auth/platform-auth.ts`，`agenthub_sid` HttpOnly cookie + SQLite sessions）；首页/分类/搜索/详情/发布/个人中心/管理台重构（`public/`）；普通用户可上传 zip 预览校验后发布（名称官方/他人保护）、发布新版本、编辑展示信息（`package_meta`）、喜欢/收藏、安装计数；下载计数、README 渲染、文件预览；`seeds/catalog.json` 提供种子分类/图标/精选；新增 API：`/auth/config|login|me|logout`、`/categories`、`/publish/preview|publish`、`/packages/:name/meta|like`、`/packages/:name/versions/:version/install`、`/me/packages|likes`。
+- **测试**：`npm test` 43 项通过；`npm run typecheck` 通过。
 
 ## 常用命令
 
@@ -69,7 +70,10 @@ npm run cli -- serve [--port 8791] [--data ./data] [--host 127.0.0.1]
 - `src/services/hub.ts`：所有业务编排（导入预览/应用、包版本、连接/密钥、Run/测试/Fix/审计）。HTTP 路由只做参数解析与错误映射。
 - `src/server/app.ts`：Node http 路由 + SSE + `public/` 静态文件；`startServer()` 返回 `{url, hub, close}` 并默认 `seedBuiltins()`（`seedBuiltins: false` 可关闭）。
 - `seeds/`：内置种子配置包源目录（直接被 `seedBuiltins` 读取）；来源/许可见 `seeds/SOURCES.md`；新增种子只需放一个规范 bundle 目录并确保确定性校验通过。
-- WebUI 对接：`docs/05-webui-integration.md`（搜索 API、BFF 代理示例、导入步骤、网络拓扑）。
+- WebUI 对接：`docs/05-webui-integration.md`（搜索 API、Agent 平台身份认证、BFF 代理示例、导入步骤、网络拓扑）。
+- 身份认证：`src/auth/platform-auth.ts`；会话在 `sessions` 表；本地开发免登录用 `AGENTHUB_AUTH_DISABLED=1`（内置管理员 id=-1，**不是**官方 owner 0）。
+- 展示元数据：`package_meta`（owner/category/icon/downloads/installs/likes/featured/title/description/tags overrides）与 `package_likes`；`seeds/catalog.json` 定义种子包的展示属性。
+- 用户发布：`POST /api/v1/publish/preview`（zip raw，暂存）→ `POST /api/v1/publish`（校验通过即 published；名称不可占用官方 `owner_id=0` 或他人包）；旧管理写接口需管理员。
 
 ## 与相邻项目的边界（非常重要）
 

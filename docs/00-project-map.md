@@ -36,7 +36,7 @@
 
 | 项目目录 | 角色 | 当前分支 / 状态（2026-12-17 观察） | 与 AgentHUB 的关系 |
 |---|---|---|---|
-| `agenthub/`（本目录） | AgentHUB 控制面：规范、导入、注册、Agent 接入与验证 | git 仓库：`main` Phase 0 基线 `eb30d68`，`dev` 开发分支（Phase 1–3 MVP，2026-12-17） | 本仓库 |
+| `agenthub/`（本目录） | AgentHUB 控制面：规范、导入、注册、Agent 接入与验证 | git 仓库：`main` Phase 0 基线 `eb30d68`，`dev` 开发分支（Phase 1–3 MVP + 用户广场/平台认证，2026-12-18） | 本仓库 |
 | `pi-web-110/` | 当前开发线的 pi-web（pi 1.10.0 依赖：`@earendil-works/*` 1.10.0） | 分支 `dev`，HEAD `1c4e5012`，工作树干净 | **配置包格式、Agent API/SSE、鉴权的权威实现**；AgentHUB 的主要调用目标与产出消费方 |
 | `pi-web-0851/` | 旧版/生产维护线（pi 0.85.1，Next 16.3.5） | 分支 `dev-0.85.1`，HEAD `9e0c9f1b`；**有用户未提交改动** | 历史/维护参考；**不要动它的工作树**。大量现有平台功能与文档在此，需与 `pi-web-110` 对照 |
 | `apkg-publisher/` | Go CLI + WebUI：加密配置包 `.apkg` 打包/解密/硬化/许可 | 分支 `master`，HEAD `332e116`；未跟踪 `publisher/`（身份/密钥，勿提交）与 `测试用命令.txt` | AgentHUB 可选调用 `pack`/`open`；`.apkg` 格式与 key 管理以它为准 |

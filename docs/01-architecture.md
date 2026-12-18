@@ -224,3 +224,15 @@ agenthub/
 - 未实现：独立 `/api/v1/validations` 资源、`POST /api/v1/imports` 的 marketplace 批量（仅 CLI）、`/api/v1/runs/:id/events` 的 Last-Event-ID 请求头回放（当前全量回放 + 客户端 seq 去重）、`.apkg` 打包、RBAC 角色、多实例同步。
 
 存储：当前用单进程 `node:sqlite`（WAL）+ 本地内容寻址目录；迁移 PostgreSQL/对象存储的接口抽象尚未做，但表结构避免方言特性、digest/artifactRef 可迁移。
+
+
+---
+
+## 10. 2026-12-18：用户体系与 Agent 广场
+
+- **认证**：`src/auth/platform-auth.ts`（sandbox-platform `/api/v1/auth/login|config|logout` 客户端）；`HubStore` 新增 `sessions`、`package_meta`、`package_likes`、`imports.owner_id/owner_username` 列（`ensureColumn` 自动迁移）。服务端 `src/server/app.ts` 用 `agenthub_sid` HttpOnly cookie 识别用户，管理员接口用 `requireAdmin`，用户发布/点赞/安装/元数据用 owner/admin 校验。
+- **展示元数据**：`package_meta`（owner/category/icon/stats/featured/overrides）与 `package_likes`；分类常量 `src/categories.ts`；种子展示属性 `seeds/catalog.json`。
+- **发布 API**：`POST /api/v1/publish/preview`（raw zip → staging + validate）、`POST /api/v1/publish`（应用标题/简介/标签/分类/图标/版本覆盖 → 写 artifact/版本/meta → published）、`PATCH /packages/:name/meta`；下载由 `exportVersionZip` 计 `downloads`，`install` 接口计 `installs`；`toggleLike` 计 `likes`。
+- **管理写接口**（imports、connections、runs、test-suites、fix-proposals、audit、bulk export）要求管理员；公开读接口（search/packages/detail/files/export/categories）无需登录；客户端读接口可带 cookie 获取 `liked/isOwner`。
+- **前端**：`public/` 重做为 SPA（hash 路由：`#/` 首页、`#/packages` 列表、`#/p/{name}` 详情、`#/publish` 发布、`#/login` 登录、`#/me` 个人中心、`#/workspace` 管理台），无外部 CDN/构建步骤；详情页 README 使用转义后再解析的安全 Markdown 渲染器。
+- **环境**：`AGENTHUB_PLATFORM_URL`、`AGENTHUB_PLATFORM_PUBLIC_URL`、`AGENTHUB_AUTH_DISABLED`、`AGENTHUB_COOKIE_SECURE`（见 `.env.example`）。

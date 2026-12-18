@@ -1,16 +1,19 @@
 const state = {
-  token: localStorage.getItem("agenthub_token") || "",
-  connections: [],
-  testSuites: [],
-  packages: [],
-  selectedPackage: null,
-  selectedVersion: null,
+  user: null,
+  authConfig: { authDisabled: false, platformConfigured: false, registerMode: "off", platformPublicUrl: "" },
+  categories: [],
+  route: { path: "/", parts: [], params: new URLSearchParams() },
+  publishPreview: null,
+  workspaceTab: "imports",
+  workspaceConnections: [],
+  workspaceImports: [],
+  workspaceRuns: [],
   currentRunId: null,
-  currentRunSource: null,
+  eventSource: null,
 };
 
-const $ = (selector) => document.querySelector(selector);
-const $$ = (selector) => [...document.querySelectorAll(selector)];
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
 function esc(value) {
   return String(value ?? "")
@@ -23,26 +26,21 @@ function esc(value) {
 
 function toast(message, isError = false) {
   const el = $("#toast");
+  if (!el) return;
   el.textContent = message;
   el.className = `toast${isError ? " error" : ""}`;
   clearTimeout(toast._timer);
-  toast._timer = setTimeout(() => el.classList.add("hidden"), 4500);
-}
-
-function authHeaders(extra = {}) {
-  const headers = { ...extra };
-  if (state.token) headers.Authorization = `Bearer ${state.token}`;
-  return headers;
+  toast._timer = setTimeout(() => el.classList.add("hidden"), 4200);
 }
 
 async function api(path, options = {}) {
-  const headers = authHeaders(options.headers || {});
+  const headers = { ...(options.headers || {}) };
   let body = options.body;
   if (body !== undefined && typeof body !== "string" && !(body instanceof Blob) && !(body instanceof ArrayBuffer) && !(body instanceof Uint8Array)) {
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(body);
   }
-  const response = await fetch(path, { ...options, headers, body });
+  const response = await fetch(path, { ...options, headers, body, credentials: "same-origin" });
   const text = await response.text();
   let payload = null;
   try {
@@ -51,7 +49,10 @@ async function api(path, options = {}) {
     payload = text;
   }
   if (!response.ok) {
-    const message = payload && typeof payload === "object" ? payload.error || JSON.stringify(payload) : String(payload || response.statusText);
+    const message =
+      payload && typeof payload === "object"
+        ? payload.error || payload.message || JSON.stringify(payload)
+        : String(payload || response.statusText);
     const error = new Error(message);
     error.status = response.status;
     error.payload = payload;
@@ -60,16 +61,62 @@ async function api(path, options = {}) {
   return payload;
 }
 
-async function downloadZip(path, options = {}) {
-  const response = await fetch(path, { ...options, headers: authHeaders(options.headers || {}) });
+function showError(error) {
+  const details = error?.payload?.details;
+  let detailText = "";
+  if (details && typeof details === "object" && Array.isArray(details.issues)) {
+    detailText = "\n" + details.issues.slice(0, 3).map((issue) => `${issue.code}: ${issue.message}`).join("\n");
+  }
+  toast(`${error?.message || String(error)}${detailText}`, true);
+}
+
+function formatDate(value) {
+  if (!value) return "-";
+  try {
+    return new Date(value).toLocaleDateString("zh-CN", { year: "numeric", month: "short", day: "numeric" });
+  } catch {
+    return String(value).slice(0, 10);
+  }
+}
+
+async function copyText(text, message = "已复制") {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(message);
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = text;
+    document.body.appendChild(area);
+    area.select();
+    try {
+      document.execCommand("copy");
+      toast(message);
+    } catch {
+      toast("复制失败，请手动复制", true);
+    }
+    area.remove();
+  }
+}
+
+async function downloadPackage(name, version) {
+  const response = await fetch(
+    `/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/export`,
+    { credentials: "same-origin" },
+  );
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `HTTP ${response.status}`);
+    let message = `下载失败（HTTP ${response.status}）`;
+    try {
+      const data = await response.json();
+      message = data.error || message;
+    } catch {
+      // ignore
+    }
+    throw new Error(message);
   }
   const blob = await response.blob();
   const disposition = response.headers.get("content-disposition") || "";
   const match = /filename="?([^";]+)"?/.exec(disposition);
-  const filename = match ? match[1] : "agenthub-export.zip";
+  const filename = match ? match[1] : `${name}-${version}.zip`;
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
@@ -80,747 +127,1354 @@ async function downloadZip(path, options = {}) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-function switchTab(tab) {
-  $$(".tab").forEach((button) => button.classList.toggle("active", button.dataset.tab === tab));
-  $$(".panel").forEach((panel) => panel.classList.toggle("active", panel.id === `tab-${tab}`));
-  const loaders = {
-    packages: loadPackages,
-    imports: loadImports,
-    connections: loadConnections,
-    runs: loadRunsTab,
-    audit: loadAudit,
+// ---------------------------------------------------------------- modals
+
+function showModal(html, wide = false) {
+  const root = $("#modal-root");
+  root.innerHTML = `<div class="modal-backdrop" data-backdrop><div class="modal${wide ? " wide" : ""}" role="dialog" aria-modal="true">${html}</div></div>`;
+  $$("[data-close]", root).forEach((button) => button.addEventListener("click", closeModal));
+  const backdrop = $("[data-backdrop]", root);
+  backdrop.addEventListener("click", (event) => {
+    if (event.target === backdrop) closeModal();
+  });
+  return root;
+}
+
+function closeModal() {
+  $("#modal-root").innerHTML = "";
+}
+
+// ------------------------------------------------------------ markdown
+
+function renderInline(escapedText) {
+  let text = escapedText;
+  text = text.replace(/`([^`]+)`/g, (_, code) => `<code>${code}</code>`);
+  text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, label, href) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+  return text;
+}
+
+function renderMarkdown(source) {
+  const input = String(source || "").replace(/\r\n/g, "\n");
+  const codeBlocks = [];
+  const withPlaceholders = input.replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code) => {
+    const index = codeBlocks.length;
+    codeBlocks.push(code.replace(/\s+$/, ""));
+    return `\u0000CODE${index}\u0000`;
+  });
+  const lines = esc(withPlaceholders).split("\n");
+  const out = [];
+  let paragraph = [];
+  let listType = null;
+  let listItems = [];
+  let quoteLines = [];
+
+  const flushParagraph = () => {
+    if (paragraph.length === 0) return;
+    out.push(`<p>${paragraph.map(renderInline).join("<br/>")}</p>`);
+    paragraph = [];
   };
-  loaders[tab]?.().catch((error) => toast(error.message, true));
+  const flushList = () => {
+    if (listItems.length === 0) return;
+    out.push(`<${listType}>${listItems.map((item) => `<li>${renderInline(item)}</li>`).join("")}</${listType}>`);
+    listItems = [];
+    listType = null;
+  };
+  const flushQuote = () => {
+    if (quoteLines.length === 0) return;
+    out.push(`<blockquote>${quoteLines.map(renderInline).join("<br/>")}</blockquote>`);
+    quoteLines = [];
+  };
+  const flushAll = () => {
+    flushParagraph();
+    flushList();
+    flushQuote();
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\s+$/, "");
+    const codeMatch = /^\u0000CODE(\d+)\u0000$/.exec(line);
+    if (codeMatch) {
+      flushAll();
+      out.push(`<pre><code>${esc(codeBlocks[Number(codeMatch[1])] || "")}</code></pre>`);
+      continue;
+    }
+    if (!line.trim()) {
+      flushAll();
+      continue;
+    }
+    const heading = /^(#{1,4})\s+(.*)$/.exec(line);
+    if (heading) {
+      flushAll();
+      const level = heading[1].length;
+      out.push(`<h${level}>${renderInline(heading[2])}</h${level}>`);
+      continue;
+    }
+    if (/^(-{3,}|\*{3,})\s*$/.test(line.trim())) {
+      flushAll();
+      out.push("<hr/>");
+      continue;
+    }
+    const quote = /^&gt;\s?(.*)$/.exec(line);
+    if (quote) {
+      flushParagraph();
+      flushList();
+      quoteLines.push(quote[1]);
+      continue;
+    }
+    if (quoteLines.length > 0) flushQuote();
+    const unordered = /^[-*+]\s+(.*)$/.exec(line.trim());
+    const ordered = /^\d+[.)]\s+(.*)$/.exec(line.trim());
+    if (unordered || ordered) {
+      flushParagraph();
+      flushQuote();
+      const type = unordered ? "ul" : "ol";
+      if (listType && listType !== type) flushList();
+      listType = type;
+      listItems.push((unordered ? unordered[1] : ordered[1]));
+      continue;
+    }
+    if (listItems.length > 0) flushList();
+    paragraph.push(line);
+  }
+  flushAll();
+  let html = out.join("\n");
+  html = html.replace(/\u0000CODE(\d+)\u0000/g, (_, index) => `<pre><code>${esc(codeBlocks[Number(index)] || "")}</code></pre>`);
+  return html;
 }
 
-function showError(error) {
-  const details = error?.payload?.details;
-  toast(`${error.message}${details ? `\n${JSON.stringify(details).slice(0, 800)}` : ""}`, true);
+// --------------------------------------------------------------- header
+
+function renderHeaderNav() {
+  const path = state.route.path;
+  const active = path === "/" ? "home" : path.startsWith("/packages") || path.startsWith("/p/") ? "packages" : path.startsWith("/publish") ? "publish" : path.startsWith("/me") ? "me" : path.startsWith("/workspace") ? "workspace" : "";
+  $$(".main-nav a").forEach((link) => link.classList.toggle("active", link.dataset.nav === active));
+  const isAdmin = state.user?.role === "admin";
+  $("#nav-workspace")?.classList.toggle("hidden", !isAdmin);
+  $("#footer-workspace")?.classList.toggle("hidden", !isAdmin);
 }
 
-function versionBadge(status) {
-  return `<span class="badge ${esc(status)}">${esc(status)}</span>`;
-}
-
-function renderIssues(validation) {
-  if (!validation) return "";
-  const issues = validation.issues || [];
-  if (issues.length === 0) return `<p class="muted small">校验通过（无问题）</p>`;
-  return `<ul class="issues">${issues
-    .map(
-      (issue) =>
-        `<li class="${esc(issue.severity)}"><b>${esc(issue.severity)}</b> · ${esc(issue.code)}${issue.path ? ` · <code>${esc(issue.path)}</code>` : ""}<br/>${esc(issue.message)}</li>`,
-    )
-    .join("")}</ul>`;
-}
-
-// ------------------------------------------------------------ packages
-async function loadPackages() {
-  const q = $("#package-search").value.trim();
-  const payload = q
-    ? await api(`/api/v1/search?q=${encodeURIComponent(q)}&limit=50`)
-    : await api("/api/v1/packages");
-  state.packages = payload.items || payload.packages || [];
-  const list = $("#package-list");
-  if (state.packages.length === 0) {
-    list.innerHTML = q
-      ? `<p class="muted">没有匹配 “${esc(q)}” 的 Agent 配置包，换个关键词试试。</p>`
-      : `<p class="muted">暂无配置包。先到“导入”页上传一个 zip。</p>`;
+function renderAuthArea() {
+  const area = $("#auth-area");
+  if (!area) return;
+  if (!state.user) {
+    area.innerHTML = `<a class="btn btn-primary btn-sm" href="#/login">登录</a>`;
     return;
   }
-  list.innerHTML = state.packages
-    .map(
-      (pkg) => `
-      <div class="item${state.selectedPackage === pkg.name ? " selected" : ""}" data-pkg="${esc(pkg.name)}">
-        <div class="title"><span>${esc(pkg.title)}</span><span class="badge">${esc(pkg.latestVersion || "-")}</span></div>
-        <div class="meta">${esc(pkg.name)} · ${pkg.versionCount} 个版本${pkg.score ? ` · 匹配分 ${esc(pkg.score)}` : ""}${pkg.tags?.length ? ` · ${pkg.tags.map(esc).join(", ")}` : ""}</div>
-        <div class="meta">${esc(pkg.description || "")}</div>
-        ${pkg.whenToUse ? `<div class="meta">适用：${esc(pkg.whenToUse)}</div>` : ""}
-        ${pkg.skills?.length ? `<div class="meta">技能：${pkg.skills.map(esc).join(", ")}</div>` : ""}
-        ${pkg.prompts?.length ? `<div class="meta">推荐提示：${esc(pkg.prompts[0])}${pkg.prompts.length > 1 ? ` 等 ${pkg.prompts.length} 条` : ""}</div>` : ""}
-      </div>`,
-    )
-    .join("");
-  list.querySelectorAll(".item").forEach((el) => el.addEventListener("click", () => selectPackage(el.dataset.pkg)));
+  const initial = (state.user.username || "U").slice(0, 1).toUpperCase();
+  area.innerHTML = `
+    <a class="btn btn-primary btn-sm" href="#/publish">发布 Agent</a>
+    <a class="user-chip" href="#/me" title="个人中心">
+      <span class="user-avatar">${esc(initial)}</span>
+      <span class="user-name">${esc(state.user.username)}</span>
+      ${state.user.role === "admin" ? `<span class="admin-chip">管理员</span>` : ""}
+    </a>
+    <button class="btn btn-ghost btn-sm" id="logout-btn" type="button">退出</button>
+  `;
+  $("#logout-btn")?.addEventListener("click", async () => {
+    try {
+      await api("/api/v1/auth/logout", { method: "POST" });
+    } catch {
+      // ignore
+    }
+    state.user = null;
+    renderAuthArea();
+    renderHeaderNav();
+    toast("已退出登录");
+    navigate("#/");
+  });
 }
 
-async function selectPackage(name) {
-  state.selectedPackage = name;
-  renderPackages();
-  try {
-    const payload = await api(`/api/v1/packages/${encodeURIComponent(name)}`);
-    const versions = (payload.versions || []).slice().reverse();
-    const container = $("#package-detail");
-    container.innerHTML = `
-      <h2>${esc(payload.package.title)} <span class="muted small">${esc(payload.package.name)}</span></h2>
-      <p class="muted">${esc(payload.package.description || "")}</p>
-      <h3>版本</h3>
-      <div class="list">
-        ${versions
+async function loadAuth() {
+  const [me, config] = await Promise.all([
+    api("/api/v1/auth/me").catch(() => ({ authenticated: false, user: null })),
+    api("/api/v1/auth/config").catch(() => state.authConfig),
+  ]);
+  state.user = me?.user || null;
+  state.authConfig = config || state.authConfig;
+  renderAuthArea();
+  renderHeaderNav();
+}
+
+function navigate(hash) {
+  if (location.hash === hash) {
+    void route();
+  } else {
+    location.hash = hash;
+  }
+}
+
+function currentPathWithQuery() {
+  return location.hash.replace(/^#/, "") || "/";
+}
+
+// -------------------------------------------------------------- home
+
+function ownerLabel(pkg) {
+  return pkg.official ? "AgentHUB" : pkg.ownerName || pkg.ownerUsername || "AgentHUB";
+}
+
+function packageCard(pkg) {
+  const icon = pkg.icon || "📦";
+  const cat = pkg.category || "productivity";
+  const tags = (pkg.tags || []).slice(0, 4);
+  return `
+    <a class="pkg-card${pkg.featured ? " featured" : ""}" href="#/p/${encodeURIComponent(pkg.name)}">
+      ${pkg.featured ? `<span class="pkg-featured-mark">官方精选</span>` : ""}
+      <div class="pkg-top">
+        <span class="pkg-icon cat-${esc(cat)}">${esc(icon)}</span>
+        <div class="pkg-title-wrap">
+          <h3 class="pkg-title">${esc(pkg.title)}</h3>
+          <div class="pkg-author">
+            <span>${esc(ownerLabel(pkg))}</span>
+            ${pkg.official ? `<span class="official-badge">官方</span>` : ""}
+            <span class="category-badge">${esc(pkg.categoryName || "效率通用")}</span>
+          </div>
+        </div>
+      </div>
+      <p class="pkg-desc">${esc(pkg.description || "这个 Agent 还没有填写简介。")}</p>
+      <div class="pkg-tags">${tags.map((tag) => `<span class="tag">#${esc(tag)}</span>`).join("")}</div>
+      <div class="pkg-footer">
+        <div class="pkg-stats">
+          <span class="stat" title="下载">↓ ${Number(pkg.downloads || 0)}</span>
+          <span class="stat" title="安装">⇩ ${Number(pkg.installs || 0)}</span>
+          <span class="stat" title="喜欢">♥ ${Number(pkg.likes || 0)}</span>
+        </div>
+        <span class="pkg-version">v${esc(pkg.latestVersion || "1.0.0")}</span>
+      </div>
+    </a>`;
+}
+
+function renderCardGrid(items, emptyText = "暂无配置包") {
+  if (!items.length) {
+    return `<div class="empty-state"><strong>${esc(emptyText)}</strong><span>换个关键词或分类试试。</span></div>`;
+  }
+  return items.map(packageCard).join("");
+}
+
+async function renderHome() {
+  const view = $("#view");
+  view.innerHTML = `<div class="loading-block"><span class="spinner"></span> 正在加载 Agent 广场…</div>`;
+  const [recommendedPayload, newestPayload, categoryPayload] = await Promise.all([
+    api("/api/v1/packages?status=published&sort=recommended"),
+    api("/api/v1/packages?status=published&sort=new"),
+    api("/api/v1/categories").catch(() => ({ categories: state.categories, total: 0 })),
+  ]);
+  const all = recommendedPayload.packages || [];
+  const newest = newestPayload.packages || [];
+  state.categories = categoryPayload.categories || state.categories;
+  const featured = all.filter((pkg) => pkg.featured).slice(0, 3);
+  const spotlight = (featured.length ? featured : all).slice(0, 3);
+
+  const heroCards = spotlight
+    .map((pkg, index) => {
+      const cls = `c${index + 1}`;
+      return `
+        <a class="hero-card ${cls}" href="#/p/${encodeURIComponent(pkg.name)}">
+          <div class="hero-card-top">
+            <span class="pkg-icon cat-${esc(pkg.category || "productivity")}" style="width:38px;height:38px;border-radius:11px;font-size:19px">${esc(pkg.icon || "📦")}</span>
+            <div>
+              <div class="hero-card-title">${esc(pkg.title)}</div>
+              <div class="hero-card-sub">${esc(ownerLabel(pkg))} · ${esc(pkg.categoryName || "效率通用")}</div>
+            </div>
+          </div>
+          <p>${esc(pkg.description || "")}</p>
+          <div class="hero-card-tags">${(pkg.tags || []).slice(0, 3).map((tag) => `<span class="tag">#${esc(tag)}</span>`).join("")}</div>
+        </a>`;
+    })
+    .join("");
+
+  view.innerHTML = `
+    <section class="hero">
+      <div class="hero-inner">
+        <div class="hero-copy">
+          <span class="eyebrow"><span class="dot"></span> Agent 配置包社区</span>
+          <h1>发现让 AI 更懂你工作的<br/><em>Agent 配置包</em></h1>
+          <p class="hero-desc">下载并安装经过校验的专家 Agent：PPT、Excel、Word、PDF、Web 测试、技能创作…… 把自己的常用配置分享给更多用户。</p>
+          <form class="hero-search" id="hero-search-form">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input id="hero-search-input" type="search" placeholder="搜索 PPT、Excel、PDF、Web 测试、配置包检查…" autocomplete="off" />
+            <button class="btn btn-primary btn-lg" type="submit">搜索</button>
+          </form>
+          <div class="hero-chips">
+            <span>热门搜索：</span>
+            ${["PPT", "Excel", "PDF", "Web 测试", "配置包检查", "技能设计"]
+              .map((word) => `<button class="chip" type="button" data-hot="${esc(word)}">${esc(word)}</button>`)
+              .join("")}
+          </div>
+          <div class="hero-actions">
+            <a class="btn btn-white btn-lg" href="#/packages">浏览全部 Agent →</a>
+            <a class="btn btn-glass btn-lg" href="#/publish">发布我的 Agent</a>
+          </div>
+          <div class="hero-stats">
+            <div class="hero-stat"><strong>${all.length}</strong><span>个 Agent 配置包</span></div>
+            <div class="hero-stat"><strong>${state.categories.length || 5}</strong><span>大应用分类</span></div>
+            <div class="hero-stat"><strong>1 键</strong><span>下载与安装</span></div>
+          </div>
+        </div>
+        <div class="hero-visual">
+          <div class="hero-glow"></div>
+          ${heroCards}
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <div><h2>专家包 · 精选推荐</h2><p>一个专家包，完成一类工作。由官方精选并持续维护。</p></div>
+        <a class="section-link" href="#/packages">查看全部 →</a>
+      </div>
+      <div class="grid feature-grid">${renderCardGrid(spotlight, "还没有精选 Agent")}</div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <div><h2>按分类发现</h2><p>从你的工作场景出发，找到趁手的 Agent。</p></div>
+        <a class="section-link" href="#/packages">全部分类 →</a>
+      </div>
+      <div class="category-grid">
+        ${(state.categories.length ? state.categories : [{ id: "", name: "全部", icon: "📦", count: all.length }])
           .map(
-            (version) => `
-          <div class="item" data-version="${esc(version.version)}">
-            <div class="title"><span>${esc(version.version)} ${versionBadge(version.status)}</span><span class="muted small">${esc(version.createdAt)}</span></div>
-            <div class="meta"><code>${esc(version.digest)}</code></div>
-          </div>`,
+            (category) => `
+          <a class="category-card" href="#/packages${category.id ? `?category=${encodeURIComponent(category.id)}` : ""}">
+            <span class="category-icon">${esc(category.icon || "📦")}</span>
+            <div><strong>${esc(category.name)}</strong><span>${esc(category.description || "浏览分类")}</span></div>
+            <span class="cat-count">${category.count ?? 0}</span>
+          </a>`,
           )
           .join("")}
       </div>
-      ${versions.length ? `<button id="export-latest" class="btn" type="button">导出选中版本 zip</button>` : ""}
-      <div id="version-detail"></div>
-    `;
-    container.querySelectorAll("[data-version]").forEach((el) =>
-      el.addEventListener("click", () => selectVersion(name, el.dataset.version)),
-    );
-    const latestVersion = versions[0]?.version;
-    if (latestVersion) {
-      container.querySelector("#export-latest")?.addEventListener("click", () =>
-        downloadZip(`/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(latestVersion)}/export`).catch(showError),
-      );
-    }
-  } catch (error) {
-    showError(error);
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <div><h2>最新上架</h2><p>看看大家最近分享了哪些好用的 Agent。</p></div>
+        <a class="section-link" href="#/packages?sort=new">查看更多 →</a>
+      </div>
+      <div class="grid card-grid">${renderCardGrid(newest.slice(0, 6), "还没有新上架的 Agent")}</div>
+    </section>
+
+    <section class="publish-banner">
+      <div class="publish-banner-inner">
+        <div>
+          <h2>把你的 Agent 配置分享给更多人</h2>
+          <p>上传 zip 配置包，自动校验结构与安全规则；发布后其他人可以直接下载、安装和使用。</p>
+        </div>
+        <a class="btn btn-white btn-lg" href="#/publish">发布个人 Agent →</a>
+      </div>
+    </section>
+  `;
+
+  $("#hero-search-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const q = $("#hero-search-input").value.trim();
+    navigate(q ? `#/packages?q=${encodeURIComponent(q)}` : "#/packages");
+  });
+  $$("[data-hot]", view).forEach((button) =>
+    button.addEventListener("click", () => navigate(`#/packages?q=${encodeURIComponent(button.dataset.hot)}`)),
+  );
+}
+
+// ----------------------------------------------------------- packages
+
+function listHref(params, patch) {
+  const next = new URLSearchParams(params);
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined || value === null || value === "") next.delete(key);
+    else next.set(key, value);
   }
+  const query = next.toString();
+  return `#/packages${query ? `?${query}` : ""}`;
 }
 
-function renderPackages() {
-  $$("#package-list .item").forEach((el) => el.classList.toggle("selected", el.dataset.pkg === state.selectedPackage));
-}
-
-async function selectVersion(name, version) {
-  state.selectedVersion = { name, version };
-  try {
-    const payload = await api(`/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}`);
-    const v = payload.version;
-    const manifest = v.manifest || {};
-    const detail = $("#version-detail");
-    detail.innerHTML = `
-      <hr />
-      <h3>${esc(name)}@${esc(version)} ${versionBadge(v.status)}</h3>
-      <dl class="kv">
-        <dt>标题</dt><dd>${esc(v.title)}</dd>
-        <dt>描述</dt><dd>${esc(v.description || "")}</dd>
-        <dt>摘要</dt><dd><code>${esc(v.digest)}</code></dd>
-        <dt>来源</dt><dd>${esc(JSON.stringify(v.source || {}))}</dd>
-        <dt>标签</dt><dd>${(manifest.tags || []).map(esc).join(", ")}</dd>
-      </dl>
-      <div class="row">
-        <button id="validate-version" class="btn" type="button">重新校验</button>
-        ${v.status !== "published" ? `<button id="publish-version" class="btn" type="button">发布</button>` : ""}
-        ${v.status !== "deprecated" ? `<button id="deprecate-version" class="btn" type="button">弃用</button>` : ""}
-        <button id="export-version" class="btn" type="button">下载 zip</button>
+async function loadPackages(params) {
+  const view = $("#view");
+  const q = params.get("q") || "";
+  const category = params.get("category") || "";
+  const sort = params.get("sort") || "recommended";
+  const query = new URLSearchParams();
+  if (q) query.set("q", q);
+  if (category) query.set("category", category);
+  query.set("sort", sort);
+  query.set("status", "published");
+  query.set("limit", "100");
+  const payload = await api(`/api/v1/search?${query.toString()}`);
+  const items = payload.items || [];
+  const cats = state.categories || [];
+  view.innerHTML = `
+    <div class="page-wrap">
+      <div class="page-head">
+        <div>
+          <h1>${q ? `“${esc(q)}” 的搜索结果` : "全部 Agent 专家包"}</h1>
+          <p>共 ${payload.total ?? items.length} 个配置包 · 点击卡片查看详情、下载与安装</p>
+        </div>
+        <a class="btn btn-primary" href="#/publish">+ 发布 Agent</a>
       </div>
-      <h3>校验</h3>
-      <div id="version-validation">${renderIssues(payload.validation)}</div>
-      <h3>文件</h3>
-      <div class="file-list">${payload.files
-        .map((file) => `<button class="btn" type="button" data-file="${esc(file)}">${esc(file)}</button>`)
-        .join("")}</div>
-      <pre id="file-preview" class="hidden"></pre>
-      <h3>Agent 修复建议</h3>
-      <div class="row">
-        <select id="fix-connection">${connectionOptions()}</select>
-        <button id="fix-propose" class="btn" type="button">生成修复建议</button>
-      </div>
-      <div id="fix-result"></div>
-    `;
-    detail.querySelectorAll("[data-file]").forEach((el) =>
-      el.addEventListener("click", async () => {
-        try {
-          const file = await api(
-            `/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/files/${el.dataset.file.split("/").map(encodeURIComponent).join("/")}`,
-          );
-          const preview = detail.querySelector("#file-preview");
-          preview.classList.remove("hidden");
-          preview.textContent = file.content !== undefined ? file.content : `[binary ${file.size} bytes base64]\n${file.base64}`;
-        } catch (error) {
-          showError(error);
-        }
-      }),
-    );
-    detail.querySelector("#validate-version")?.addEventListener("click", async (event) => {
-      const button = event.currentTarget;
-      button.disabled = true;
-      try {
-        const report = await api(
-          `/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/validate`,
-          { method: "POST" },
-        );
-        detail.querySelector("#version-validation").innerHTML = renderIssues(report);
-      } catch (error) {
-        showError(error);
-      } finally {
-        button.disabled = false;
-      }
-    });
-    detail.querySelector("#publish-version")?.addEventListener("click", async () => {
-      try {
-        await api(`/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/publish`, { method: "POST" });
-        toast("已发布");
-        await selectPackage(name);
-        await selectVersion(name, version);
-      } catch (error) {
-        showError(error);
-      }
-    });
-    detail.querySelector("#deprecate-version")?.addEventListener("click", async () => {
-      try {
-        await api(`/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/deprecate`, { method: "POST" });
-        toast("已弃用");
-        await selectPackage(name);
-        await selectVersion(name, version);
-      } catch (error) {
-        showError(error);
-      }
-    });
-    detail.querySelector("#export-version")?.addEventListener("click", () =>
-      downloadZip(`/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/export`).catch(showError),
-    );
-    detail.querySelector("#fix-propose")?.addEventListener("click", async (event) => {
-      const connectionId = detail.querySelector("#fix-connection").value;
-      if (!connectionId) {
-        toast("先选择一个 Agent 连接", true);
-        return;
-      }
-      const button = event.currentTarget;
-      button.disabled = true;
-      button.textContent = "生成中…";
-      try {
-        const proposal = await api(
-          `/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/fix-proposals`,
-          { method: "POST", body: { connectionId } },
-        );
-        const target = detail.querySelector("#fix-result");
-        target.innerHTML = `
-          <div class="card">
-            <p><b>建议：</b>${esc(proposal.summary || "(无摘要)")} <span class="badge">${esc(proposal.status)}</span></p>
-            <p class="muted small">修改文件：${proposal.edits.map((edit) => esc(edit.path)).join(", ")}</p>
-            ${renderIssues(proposal.proposedReport)}
-            <div class="row">
-              <input id="fix-version" placeholder="新版本号（默认 patch+1）" />
-              <label class="small"><input id="fix-publish" type="checkbox" /> 直接发布</label>
-              <button id="fix-apply" class="btn primary" type="button">应用修改</button>
-            </div>
+      <div class="filter-bar">
+        <div class="filter-pills">
+          <a class="pill${category ? "" : " active"}" href="${listHref(params, { category: "" })}">全部</a>
+          ${cats
+            .map(
+              (cat) =>
+                `<a class="pill${category === cat.id ? " active" : ""}" href="${listHref(params, { category: cat.id })}">${esc(cat.icon || "")} ${esc(cat.name)}</a>`,
+            )
+            .join("")}
+        </div>
+        <div class="list-controls">
+          <div class="search-input">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input id="packages-search" type="search" value="${esc(q)}" placeholder="搜索名称、用途、标签…" />
           </div>
-        `;
-        target.querySelector("#fix-apply").addEventListener("click", async (applyEvent) => {
-          const applyButton = applyEvent.currentTarget;
-          applyButton.disabled = true;
-          try {
-            const versionInput = target.querySelector("#fix-version").value.trim();
-            const publish = target.querySelector("#fix-publish").checked;
-            const applied = await api(`/api/v1/fix-proposals/${encodeURIComponent(proposal.id)}/apply`, {
-              method: "POST",
-              body: { ...(versionInput ? { version: versionInput } : {}), publish },
-            });
-            toast(`已生成 ${applied.version.packageName}@${applied.version.version}`);
-            await selectPackage(applied.version.packageName);
-            await selectVersion(applied.version.packageName, applied.version.version);
-          } catch (error) {
-            showError(error);
-            applyButton.disabled = false;
-          }
-        });
-      } catch (error) {
-        showError(error);
-      } finally {
-        button.disabled = false;
-        button.textContent = "生成修复建议";
-      }
-    });
-  } catch (error) {
-    showError(error);
-  }
+          <select id="packages-sort" aria-label="排序">
+            <option value="recommended"${sort === "recommended" ? " selected" : ""}>综合推荐</option>
+            <option value="new"${sort === "new" ? " selected" : ""}>最新发布</option>
+            <option value="downloads"${sort === "downloads" ? " selected" : ""}>下载最多</option>
+            <option value="likes"${sort === "likes" ? " selected" : ""}>最多喜欢</option>
+          </select>
+        </div>
+      </div>
+      <div class="grid card-grid">${renderCardGrid(items, q ? "没有找到匹配的 Agent" : "暂无已发布的 Agent")}</div>
+    </div>
+  `;
+  const searchInput = $("#packages-search");
+  searchInput?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      navigate(listHref(params, { q: searchInput.value.trim() }));
+    }
+  });
+  $("#packages-sort")?.addEventListener("change", (event) => {
+    navigate(listHref(params, { sort: event.target.value }));
+  });
 }
 
-function connectionOptions(selected) {
-  if (state.connections.length === 0) return `<option value="">（无连接，请先创建）</option>`;
-  return state.connections
-    .map(
-      (conn) =>
-        `<option value="${esc(conn.id)}"${selected === conn.id ? " selected" : ""}>${esc(conn.name)} (${esc(conn.kind)})${conn.hasKey ? "" : " · 无 Key"}</option>`,
-    )
+// ------------------------------------------------------------- detail
+
+function categoryOptions(selected) {
+  return (state.categories.length
+    ? state.categories
+    : [{ id: "office", name: "办公效率" }, { id: "dev", name: "开发与配置" }, { id: "testing", name: "测试与质检" }, { id: "content", name: "内容创作" }, { id: "productivity", name: "效率通用" }]
+  )
+    .map((cat) => `<option value="${esc(cat.id)}"${selected === cat.id ? " selected" : ""}>${esc(cat.icon || "")} ${esc(cat.name)}</option>`)
     .join("");
 }
 
-// ------------------------------------------------------------- imports
-function renderImportPreview(payload) {
-  const { import: row, validation } = payload;
-  const report = row.report || {};
-  const container = $("#import-result");
-  container.innerHTML = `
-    <div class="card">
-      <h3>${esc(row.packageName)}@${esc(row.packageVersion)} <span class="badge">${esc(row.status)}</span></h3>
-      <dl class="kv">
-        <dt>格式</dt><dd>${esc(row.format)}</dd>
-        <dt>需要复核</dt><dd>${report.requiresReview ? "是" : "否"}</dd>
-        <dt>映射文件</dt><dd>${(report.mapped || []).length}</dd>
-        <dt>不支持项</dt><dd>${(report.unsupported || []).length}</dd>
-        <dt>摘要</dt><dd><code>${esc(row.digest || "")}</code></dd>
-      </dl>
-      ${validation ? renderIssues(validation) : ""}
-      ${
-        (report.unsupported || []).length
-          ? `<details><summary>不支持的内容（${report.unsupported.length}）</summary><pre>${esc(JSON.stringify(report.unsupported, null, 2))}</pre></details>`
-          : ""
-      }
-      <div class="row">
-        <label class="small"><input id="import-replace" type="checkbox" /> 覆盖同版本（replace）</label>
-        <button id="apply-draft" class="btn" type="button">应用为草稿</button>
-        <button id="apply-publish" class="btn primary" type="button">校验并发布</button>
-        <button id="discard-import" class="btn danger" type="button">丢弃</button>
+function openMetaEditor(pkg) {
+  const root = showModal(
+    `
+    <div class="modal-head"><h2>编辑 Agent 展示信息</h2><button class="modal-close" data-close type="button">×</button></div>
+    <form id="meta-form" class="form-grid">
+      <div class="form-grid two">
+        <div class="field-wrap">
+          <label>图标（Emoji）</label>
+          <input name="icon" type="text" maxlength="16" value="${esc(pkg.icon || "📦")}" />
+          <div class="emoji-pick">${["📽️", "📊", "📝", "📄", "🧩", "🧪", "🛡️", "🚀", "🤖", "📦", "✨", "🧠"].map((emoji) => `<button type="button" data-emoji="${emoji}">${emoji}</button>`).join("")}</div>
+        </div>
+        <div class="field-wrap">
+          <label>分类</label>
+          <select name="category">${categoryOptions(pkg.category)}</select>
+        </div>
       </div>
-    </div>
-  `;
-  const apply = async (publish) => {
+      <div class="field-wrap"><label>标题</label><input name="title" type="text" required maxlength="200" value="${esc(pkg.title || "")}" /></div>
+      <div class="field-wrap"><label>简介</label><textarea name="description" rows="4" maxlength="5000">${esc(pkg.description || "")}</textarea></div>
+      <div class="field-wrap"><label>标签（逗号分隔）</label><input name="tags" type="text" value="${esc((pkg.tags || []).join(", "))}" /><span class="field-hint">最多 20 个标签，用逗号分隔</span></div>
+      <div id="meta-error" class="form-error hidden"></div>
+      <div class="modal-actions">
+        <button class="btn" type="button" data-close>取消</button>
+        <button class="btn btn-primary" type="submit">保存修改</button>
+      </div>
+    </form>
+    `,
+    true,
+  );
+  $$("[data-emoji]", root).forEach((button) =>
+    button.addEventListener("click", () => {
+      root.querySelector('input[name="icon"]').value = button.dataset.emoji;
+    }),
+  );
+  $("#meta-form", root).addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
     try {
-      const result = await api(`/api/v1/imports/${encodeURIComponent(row.id)}/apply`, {
-        method: "POST",
-        body: { publish, replace: container.querySelector("#import-replace").checked },
+      await api(`/api/v1/packages/${encodeURIComponent(pkg.name)}/meta`, {
+        method: "PATCH",
+        body: {
+          icon: form.get("icon"),
+          title: form.get("title"),
+          description: form.get("description"),
+          category: form.get("category"),
+          tags: form.get("tags"),
+        },
       });
-      toast(`已应用 ${result.version.packageName}@${result.version.version}`);
-      await loadImports();
-      await loadPackages();
+      closeModal();
+      toast("展示信息已更新");
+      await route();
     } catch (error) {
-      showError(error);
-    }
-  };
-  container.querySelector("#apply-draft").addEventListener("click", () => apply(false));
-  container.querySelector("#apply-publish").addEventListener("click", () => apply(true));
-  container.querySelector("#discard-import").addEventListener("click", async () => {
-    try {
-      await api(`/api/v1/imports/${encodeURIComponent(row.id)}/discard`, { method: "POST" });
-      toast("已丢弃");
-      $("#import-result").innerHTML = "";
-      await loadImports();
-    } catch (error) {
-      showError(error);
+      const box = $("#meta-error", root);
+      box.textContent = error.message;
+      box.classList.remove("hidden");
     }
   });
 }
 
-async function loadImports() {
-  const payload = await api("/api/v1/imports");
-  const list = $("#import-list");
-  const rows = payload.imports || [];
-  if (rows.length === 0) {
-    list.innerHTML = `<p class="muted">暂无导入记录</p>`;
-    return;
+async function renderDetail(name, params) {
+  const view = $("#view");
+  view.innerHTML = `<div class="loading-block"><span class="spinner"></span> 正在加载配置包…</div>`;
+  const payload = await api(`/api/v1/packages/${encodeURIComponent(name)}`);
+  const pkg = payload.package;
+  const versions = payload.versions || [];
+  const requestedVersion = params.get("version");
+  const latest = versions[versions.length - 1];
+  const selectedVersion = (requestedVersion && versions.find((v) => v.version === requestedVersion)) || latest;
+  if (!selectedVersion) throw new Error("该配置包没有可用版本");
+  const detail = await api(
+    `/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(selectedVersion.version)}`,
+  );
+  let readme = "";
+  for (const candidate of ["readme.md", "AGENTS.md"]) {
+    try {
+      const file = await api(
+        `/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(selectedVersion.version)}/files/${candidate}`,
+      );
+      if (file.content) {
+        readme = file.content;
+        break;
+      }
+    } catch {
+      // try next
+    }
   }
-  list.innerHTML = rows
-    .map(
-      (row) => `
-      <div class="item" data-import="${esc(row.id)}">
-        <div class="title"><span>${esc(row.packageName || "(unknown)")}@${esc(row.packageVersion || "?")}</span><span class="badge ${esc(row.status)}">${esc(row.status)}</span></div>
-        <div class="meta">${esc(row.format)} · ${esc(row.filename || row.sourcePath || "")} · ${esc(row.createdAt)}</div>
-      </div>`,
-    )
-    .join("");
-  list.querySelectorAll("[data-import]").forEach((el) =>
-    el.addEventListener("click", async () => {
+  const isOwner = Boolean(pkg.isOwner || state.user?.role === "admin");
+  const skills = pkg.skills || [];
+  const prompts = pkg.prompts || [];
+  const files = detail.files || [];
+  const validation = detail.validation;
+
+  view.innerHTML = `
+    <div class="page-wrap">
+      <div class="breadcrumb">
+        <a href="#/">发现</a><span>/</span>
+        <a href="#/packages?category=${encodeURIComponent(pkg.category || "")}">${esc(pkg.categoryName || "分类")}</a><span>/</span>
+        <span>${esc(pkg.title)}</span>
+      </div>
+      <div class="detail-layout">
+        <div class="detail-main">
+          <div class="detail-hero">
+            <div class="detail-hero-top">
+              <span class="detail-icon cat-${esc(pkg.category || "productivity")}">${esc(pkg.icon || "📦")}</span>
+              <div class="detail-head-info">
+                <h1>${esc(pkg.title)} ${pkg.official ? `<span class="official-badge">官方</span>` : ""}</h1>
+                <div class="detail-meta-row">
+                  <span class="category-badge">${esc(pkg.categoryName || "效率通用")}</span>
+                  <span class="tag">v${esc(selectedVersion.version)}</span>
+                  <span class="muted small">由 ${esc(ownerLabel(pkg))} 分享 · ${formatDate(pkg.updatedAt)} 更新</span>
+                </div>
+                <p class="detail-desc">${esc(pkg.description || "")}</p>
+                <div class="pkg-tags">${(pkg.tags || []).map((tag) => `<span class="tag">#${esc(tag)}</span>`).join("")}</div>
+                <div class="detail-stats">
+                  <span>↓ ${Number(pkg.downloads || 0)} 次下载</span>
+                  <span>⇩ ${Number(pkg.installs || 0)} 次安装</span>
+                  <span>♥ ${Number(pkg.likes || 0)} 人喜欢</span>
+                </div>
+              </div>
+            </div>
+            <div class="detail-actions">
+              <button id="btn-download" class="btn btn-primary btn-lg" type="button">下载配置包 zip</button>
+              <button id="btn-install" class="btn btn-lg" type="button">一键安装指引</button>
+              <button id="btn-like" class="btn btn-lg${pkg.liked ? " btn-soft" : ""}" type="button">${pkg.liked ? "♥ 已喜欢" : "♡ 喜欢"} · ${Number(pkg.likes || 0)}</button>
+              <button id="btn-share" class="btn btn-ghost btn-lg" type="button">复制分享链接</button>
+              ${isOwner ? `<button id="btn-edit-meta" class="btn btn-ghost" type="button">编辑信息</button><a class="btn btn-ghost" href="#/publish">发布新版本</a>` : ""}
+            </div>
+          </div>
+
+          <section class="panel">
+            <div class="panel-head"><h2 class="panel-title">详细介绍</h2><span class="badge ${validation?.ok ? "published" : "deprecated"}">${validation?.ok ? "校验通过" : "有待处理问题"}</span></div>
+            <div class="markdown-body">${readme ? renderMarkdown(readme) : `<p>${esc(pkg.description || "该配置包暂无 README。")}</p>`}</div>
+          </section>
+
+          <section class="panel">
+            <h2 class="panel-title">包含的能力</h2>
+            <div style="margin-top:10px">
+              <div class="muted small" style="margin-bottom:6px">技能（Skills）</div>
+              <div class="skill-chips">${skills.length ? skills.map((skill) => `<span class="skill-chip">${esc(skill)}</span>`).join("") : `<span class="muted">未声明技能目录（可能包含指令、提示词或扩展）</span>`}</div>
+            </div>
+            ${prompts.length ? `<div style="margin-top:16px"><div class="muted small" style="margin-bottom:6px">推荐提示</div><div class="prompt-list">${prompts.map((prompt) => `<button class="prompt-item" type="button" data-prompt="${esc(prompt)}">“${esc(prompt)}”</button>`).join("")}</div></div>` : ""}
+          </section>
+
+          <section class="panel">
+            <div class="panel-head"><h2 class="panel-title">文件清单</h2><span class="muted small">${files.length} 个文件</span></div>
+            <div class="file-list">
+              ${files
+                .slice(0, 60)
+                .map(
+                  (file) => `
+                <details class="file-item" data-file="${esc(file)}">
+                  <summary>${esc(file)}</summary>
+                  <pre class="file-content">点击展开加载内容…</pre>
+                </details>`,
+                )
+                .join("")}
+              ${files.length > 60 ? `<div class="muted small">仅展示前 60 个文件，完整文件请下载 zip 查看。</div>` : ""}
+            </div>
+          </section>
+
+          ${validation && !validation.ok ? `<section class="panel"><h2 class="panel-title">校验问题</h2><div class="issue-list">${validation.issues.filter((i) => i.severity === "error").map((issue) => `<div class="issue error"><b>${esc(issue.code)}</b> ${esc(issue.message)}</div>`).join("")}</div></section>` : ""}
+        </div>
+
+        <aside class="detail-side">
+          <div class="side-card">
+            <h3>安装使用</h3>
+            <ol class="install-steps">
+              <li>点击「下载配置包 zip」保存文件。</li>
+              <li>打开 pi-web → 设置 → Agents 管理 → 上传模板。</li>
+              <li>在项目菜单「套用配置模板…」或新建项目时选择它。</li>
+            </ol>
+            <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn btn-primary btn-sm" id="side-download" type="button">下载 zip</button>
+              <button class="btn btn-sm" id="side-install" type="button">安装指引</button>
+            </div>
+          </div>
+          <div class="side-card">
+            <h3>基本信息</h3>
+            <div class="info-list">
+              <div class="info-row"><span>作者</span><span>${esc(ownerLabel(pkg))}${pkg.official ? " · 官方" : ""}</span></div>
+              <div class="info-row"><span>分类</span><span>${esc(pkg.categoryName || "效率通用")}</span></div>
+              <div class="info-row"><span>包名</span><span><code>${esc(pkg.name)}</code></span></div>
+              <div class="info-row"><span>最新版本</span><span>${esc(latest?.version || "-")}</span></div>
+              <div class="info-row"><span>更新时间</span><span>${formatDate(pkg.updatedAt)}</span></div>
+              ${pkg.source?.uri ? `<div class="info-row"><span>来源</span><span>${esc(pkg.source.uri)}</span></div>` : ""}
+            </div>
+          </div>
+          <div class="side-card">
+            <h3>版本历史（${versions.length}）</h3>
+            <div class="version-list">
+              ${versions
+                .slice()
+                .reverse()
+                .map(
+                  (version) => `
+                <a class="version-row${version.version === selectedVersion.version ? " current" : ""}" href="#/p/${encodeURIComponent(name)}?version=${encodeURIComponent(version.version)}">
+                  <span><b>v${esc(version.version)}</b></span>
+                  <span class="badge ${esc(version.status)}">${esc(version.status)}</span>
+                </a>`,
+                )
+                .join("")}
+            </div>
+          </div>
+          ${isOwner ? `<div class="side-card"><h3>管理</h3><div style="display:flex;flex-direction:column;gap:8px"><button id="side-edit-meta" class="btn" type="button">编辑展示信息</button><a class="btn" href="#/publish">上传新版本</a></div></div>` : ""}
+        </aside>
+      </div>
+    </div>
+  `;
+
+  const doDownload = async () => {
+    try {
+      await downloadPackage(name, selectedVersion.version);
+      toast("已开始下载配置包");
+      await renderDetail(name, params);
+    } catch (error) {
+      showError(error);
+    }
+  };
+  const openInstall = async () => {
+    if (!state.user) {
+      toast("请先登录后再安装");
+      navigate(`#/login?next=${encodeURIComponent(currentPathWithQuery())}`);
+      return;
+    }
+    try {
+      const result = await api(
+        `/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(selectedVersion.version)}/install`,
+        { method: "POST" },
+      );
+      showModal(`
+        <div class="modal-head"><h2>安装 ${esc(pkg.title)}</h2><button class="modal-close" data-close type="button">×</button></div>
+        <p class="muted" style="margin-top:0">已记录安装次数。按下面步骤把配置包安装到你的 pi-web：</p>
+        <ol class="install-steps">${(result.steps || []).map((step) => `<li>${esc(step)}</li>`).join("")}</ol>
+        <div class="modal-actions">
+          <button class="btn" data-close type="button">关闭</button>
+          <button class="btn btn-primary" id="modal-download" type="button">下载 zip</button>
+        </div>
+      `);
+      $("#modal-download")?.addEventListener("click", async () => {
+        closeModal();
+        await downloadPackage(name, selectedVersion.version);
+        await renderDetail(name, params);
+      });
+      await renderDetail(name, params);
+    } catch (error) {
+      showError(error);
+    }
+  };
+  $("#btn-download")?.addEventListener("click", doDownload);
+  $("#side-download")?.addEventListener("click", doDownload);
+  $("#btn-install")?.addEventListener("click", openInstall);
+  $("#side-install")?.addEventListener("click", openInstall);
+  $("#btn-like")?.addEventListener("click", async () => {
+    if (!state.user) {
+      navigate(`#/login?next=${encodeURIComponent(currentPathWithQuery())}`);
+      return;
+    }
+    try {
+      const result = await api(`/api/v1/packages/${encodeURIComponent(name)}/like`, { method: "POST" });
+      toast(result.liked ? "已加入喜欢" : "已取消喜欢");
+      await renderDetail(name, params);
+    } catch (error) {
+      showError(error);
+    }
+  });
+  $("#btn-share")?.addEventListener("click", () => copyText(location.href, "分享链接已复制"));
+  $("#btn-edit-meta")?.addEventListener("click", () => openMetaEditor(pkg));
+  $("#side-edit-meta")?.addEventListener("click", () => openMetaEditor(pkg));
+  $$(".prompt-item", view).forEach((button) =>
+    button.addEventListener("click", () => copyText(button.dataset.prompt || "", "推荐提示已复制")),
+  );
+  $$(".file-item", view).forEach((details) =>
+    details.addEventListener("toggle", async () => {
+      if (!details.open || details.dataset.loaded === "1") return;
+      const file = details.dataset.file;
+      const pre = details.querySelector(".file-content");
+      pre.textContent = "加载中…";
       try {
-        const described = await api(`/api/v1/imports/${encodeURIComponent(el.dataset.import)}`);
-        renderImportPreview(described);
+        const payload = await api(
+          `/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(selectedVersion.version)}/files/${file.split("/").map(encodeURIComponent).join("/")}`,
+        );
+        pre.textContent = payload.content !== undefined ? payload.content : `[binary ${payload.size} bytes base64]\n${payload.base64}`;
+        details.dataset.loaded = "1";
       } catch (error) {
-        showError(error);
+        pre.textContent = `加载失败：${error.message}`;
       }
     }),
   );
 }
 
-async function uploadImport() {
-  const file = $("#import-file").files[0];
-  if (!file) {
-    toast("请选择一个 zip 文件", true);
+// ------------------------------------------------------------ publish
+
+async function renderPublish(params) {
+  const view = $("#view");
+  if (!state.user) {
+    view.innerHTML = `
+      <div class="login-prompt">
+        <div class="big-icon">📦</div>
+        <h2>登录后发布你的 Agent</h2>
+        <p>使用 Agent 平台账号登录后，即可上传并分享自己的配置包；发布前会自动校验包结构。</p>
+        <a class="btn btn-primary btn-lg" href="#/login?next=%2Fpublish">去登录</a>
+      </div>`;
     return;
   }
-  const button = $("#import-upload");
-  button.disabled = true;
+  const preview = state.publishPreview;
+  view.innerHTML = `
+    <div class="page-wrap">
+      <div class="page-head">
+        <div><h1>发布 Agent 配置包</h1><p>上传一个配置包 zip（含 .pi/bundle.json 及 .pi/ 内容），校验通过后即可发布分享。</p></div>
+      </div>
+      <div class="publish-layout">
+        <div>
+          <div class="panel">
+            <div class="upload-zone" id="upload-zone">
+              <div class="up-icon">⬆️</div>
+              <h3>${preview ? "重新上传配置包" : "拖拽 zip 到此处，或点击选择文件"}</h3>
+              <p>支持 Claude Code Plugin / Agent Skills / AGENTS.md / MCP / APM / canonical bundle zip，最大 200MB</p>
+              <input id="publish-file" type="file" accept=".zip,application/zip" />
+              <button id="choose-file" class="btn btn-primary" type="button">${preview ? "选择新文件" : "选择 zip 文件"}</button>
+              <span id="upload-status" class="muted small"></span>
+            </div>
+            <div id="publish-preview" class="preview-result">${preview ? renderPreviewHtml(preview) : ""}</div>
+          </div>
+        </div>
+        <aside class="detail-side">
+          <div class="side-card">
+            <h3>发布须知</h3>
+            <ul class="install-steps" style="padding-left:16px">
+              <li>zip 根目录或包装目录内需要包含 <code>.pi/bundle.json</code>（或可识别的外部格式）。</li>
+              <li><code>name</code> 是配置包唯一标识：官方或其他用户的名称不能占用。</li>
+              <li>更新自己的 Agent 时，请提高 <code>version</code> 后重新上传。</li>
+              <li>配置包通过路径、凭据、MCP 与技能结构校验后才能发布。</li>
+              <li>发布内容会公开展示，请确认不包含密钥、隐私或未授权内容。</li>
+            </ul>
+          </div>
+          <div class="side-card">
+            <h3>没有现成配置包？</h3>
+            <p class="muted small">可以在 pi-web 中安装 Agent Builder / skill-creator 等 Agent，让 Agent 帮你生成一个标准配置包后再上传发布。</p>
+          </div>
+        </aside>
+      </div>
+    </div>
+  `;
+  const fileInput = $("#publish-file");
+  const uploadZone = $("#upload-zone");
+  const choose = $("#choose-file");
+  choose?.addEventListener("click", () => fileInput.click());
+  uploadZone?.addEventListener("dragover", (event) => {
+    event.preventDefault();
+    uploadZone.classList.add("dragover");
+  });
+  uploadZone?.addEventListener("dragleave", () => uploadZone.classList.remove("dragover"));
+  uploadZone?.addEventListener("drop", (event) => {
+    event.preventDefault();
+    uploadZone.classList.remove("dragover");
+    const file = event.dataTransfer?.files?.[0];
+    if (file) void uploadPublishFile(file);
+  });
+  fileInput?.addEventListener("change", () => {
+    const file = fileInput.files?.[0];
+    if (file) void uploadPublishFile(file);
+  });
+  if (preview) bindPreviewForm(preview);
+}
+
+async function uploadPublishFile(file) {
+  if (!file.name.toLowerCase().endsWith(".zip")) {
+    toast("请选择 .zip 格式的配置包", true);
+    return;
+  }
+  if (!state.user) {
+    navigate("#/login?next=%2Fpublish");
+    return;
+  }
+  const status = $("#upload-status");
+  if (status) status.innerHTML = `<span class="spinner"></span> 上传并校验中…`;
   try {
-    const payload = await api(`/api/v1/imports?filename=${encodeURIComponent(file.name)}`, {
+    const payload = await api(`/api/v1/publish/preview?filename=${encodeURIComponent(file.name)}`, {
       method: "POST",
       headers: { "Content-Type": "application/zip" },
       body: file,
     });
-    renderImportPreview(payload);
-    await loadImports();
-    toast("导入预览已生成");
+    state.publishPreview = payload;
+    await renderPublish(new URLSearchParams());
+    toast("预览已生成，请确认信息后发布");
   } catch (error) {
+    if (status) status.textContent = "";
     showError(error);
-  } finally {
-    button.disabled = false;
   }
 }
 
-// --------------------------------------------------------- connections
-async function loadConnections() {
-  const payload = await api("/api/v1/connections");
-  state.connections = payload.connections || [];
-  renderConnections();
-  refreshConnectionSelects();
-}
-
-function renderConnections() {
-  const list = $("#connection-list");
-  if (state.connections.length === 0) {
-    list.innerHTML = `<p class="muted">还没有配置 Agent 连接。</p>`;
-    return;
-  }
-  list.innerHTML = state.connections
+function renderIssuesHtml(validation) {
+  if (!validation) return "";
+  const issues = validation.issues || [];
+  if (!issues.length) return `<div class="issue info">✓ 校验通过，没有发现问题</div>`;
+  return `<div class="issue-list">${issues
+    .slice(0, 12)
     .map(
-      (conn) => `
-      <div class="item">
-        <div class="title"><span>${esc(conn.name)}</span><span class="badge">${esc(conn.kind)}</span></div>
-        <div class="meta">${esc(conn.baseUrl)} · 项目 ${esc(conn.defaultProjectId || "-")}</div>
-        <div class="meta">Key: ${conn.hasKey ? `已保存 ${esc(conn.keyHint || "")}` : "未配置"} · 用途: ${(conn.purposes || []).map(esc).join(", ")}</div>
-        <div class="meta">健康: ${conn.lastHealth ? `${conn.lastHealth.ok ? "OK" : "失败"} · ${esc(conn.lastHealth.checkedAt || "")}${conn.lastHealth.error ? ` · ${esc(conn.lastHealth.error)}` : ""}` : "未测试"}</div>
-        <div class="row" style="margin-top:8px">
-          <button class="btn" type="button" data-test-conn="${esc(conn.id)}">测试连接</button>
-          <button class="btn danger" type="button" data-delete-conn="${esc(conn.id)}">删除</button>
+      (issue) =>
+        `<div class="issue ${esc(issue.severity)}"><b>${esc(issue.code)}</b>${issue.path ? ` <code>${esc(issue.path)}</code>` : ""} · ${esc(issue.message)}</div>`,
+    )
+    .join("")}</div>`;
+}
+
+function renderPreviewHtml(preview) {
+  return `
+    <hr style="border:none;border-top:1px solid var(--border);margin:18px 0" />
+    <div class="panel-head"><h2 class="panel-title">发布预览</h2><span class="badge ${preview.validation?.ok ? "published" : "deprecated"}">${preview.validation?.ok ? "校验通过" : "需要修正"}</span></div>
+    ${renderIssuesHtml(preview.validation)}
+    ${preview.existingPackage ? `<div class="issue warning">已存在同名配置包 <b>${esc(preview.existingPackage.name)}</b>（作者：${esc(preview.existingPackage.ownerUsername)}${preview.existingPackage.official ? " · 官方" : ""}）。${preview.existingPackage.canPublishNewVersion ? "你是作者，可在更新 version 后发布新版本。" : "你不能使用该名称，请修改 .pi/bundle.json 的 name 后重新上传。"}</div>` : ""}
+    <form id="publish-form" class="form-grid" style="margin-top:14px">
+      <div class="form-grid two">
+        <div class="field-wrap">
+          <label>图标（Emoji）</label>
+          <input name="icon" type="text" maxlength="16" value="${esc(preview.suggestions?.icon || "📦")}" />
+          <div class="emoji-pick">${["📽️", "📊", "📝", "📄", "🧩", "🧪", "🛡️", "🚀", "🤖", "📦", "✨", "🧠"].map((emoji) => `<button type="button" data-emoji="${emoji}">${emoji}</button>`).join("")}</div>
         </div>
-      </div>`,
-    )
-    .join("");
-  list.querySelectorAll("[data-test-conn]").forEach((el) =>
-    el.addEventListener("click", async () => {
-      el.disabled = true;
-      try {
-        const health = await api(`/api/v1/connections/${encodeURIComponent(el.dataset.testConn)}/test`, { method: "POST" });
-        toast(health.ok ? "连接成功" : `连接失败：${health.error || "unknown"}`, !health.ok);
-        await loadConnections();
-      } catch (error) {
-        showError(error);
-      } finally {
-        el.disabled = false;
-      }
-    }),
-  );
-  list.querySelectorAll("[data-delete-conn]").forEach((el) =>
-    el.addEventListener("click", async () => {
-      if (!confirm("删除这个连接？已保存的 API Key 也会删除。")) return;
-      try {
-        await api(`/api/v1/connections/${encodeURIComponent(el.dataset.deleteConn)}`, { method: "DELETE" });
-        toast("已删除");
-        await loadConnections();
-      } catch (error) {
-        showError(error);
-      }
-    }),
-  );
+        <div class="field-wrap">
+          <label>分类</label>
+          <select name="category">${categoryOptions(preview.suggestions?.category || "productivity")}</select>
+        </div>
+      </div>
+      <div class="form-grid two">
+        <div class="field-wrap"><label>标题</label><input name="title" type="text" required maxlength="200" value="${esc(preview.draft?.title || "")}" /></div>
+        <div class="field-wrap"><label>版本号</label><input name="version" type="text" required value="${esc(preview.draft?.version || "1.0.0")}" /><span class="field-hint">更新已有 Agent 时请提高版本号</span></div>
+      </div>
+      <div class="field-wrap"><label>简介</label><textarea name="description" rows="4" maxlength="5000">${esc(preview.draft?.description || "")}</textarea></div>
+      <div class="field-wrap"><label>标签（逗号分隔）</label><input name="tags" type="text" value="${esc((preview.draft?.tags || []).join(", "))}" /></div>
+      <div class="meta-summary">
+        <div><span class="meta-pill">包名 <code>${esc(preview.draft?.name || "")}</code></span> <span class="meta-pill">技能 ${esc((preview.draft?.skills || []).join(", ") || "-")}</span></div>
+      </div>
+      <div id="publish-error" class="form-error hidden"></div>
+      <div class="row" style="display:flex;gap:8px;align-items:center">
+        <button class="btn btn-primary btn-lg" type="submit" ${preview.validation?.ok ? "" : "disabled"}>发布到 Agent 广场</button>
+        <button class="btn btn-ghost" type="button" id="reset-preview">取消预览</button>
+      </div>
+    </form>`;
 }
 
-function refreshConnectionSelects() {
-  const runSelect = $("#run-connection");
-  if (runSelect) runSelect.innerHTML = connectionOptions(runSelect.value);
-  const fixSelect = document.querySelector("#fix-connection");
-  if (fixSelect) fixSelect.innerHTML = connectionOptions(fixSelect.value);
+function bindPreviewForm(preview) {
+  const form = $("#publish-form");
+  if (!form) return;
+  $$("[data-emoji]", form).forEach((button) =>
+    button.addEventListener("click", () => {
+      form.querySelector('input[name="icon"]').value = button.dataset.emoji;
+    }),
+  );
+  $("#reset-preview", form)?.addEventListener("click", () => {
+    state.publishPreview = null;
+    void renderPublish(new URLSearchParams());
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const button = form.querySelector('button[type="submit"]');
+    const errorBox = $("#publish-error", form);
+    button.disabled = true;
+    errorBox.classList.add("hidden");
+    try {
+      const result = await api("/api/v1/publish", {
+        method: "POST",
+        body: {
+          importId: preview.import.id,
+          title: data.get("title"),
+          description: data.get("description"),
+          tags: data.get("tags"),
+          category: data.get("category"),
+          icon: data.get("icon"),
+          version: data.get("version"),
+        },
+      });
+      state.publishPreview = null;
+      toast("发布成功！");
+      navigate(`#/p/${encodeURIComponent(result.version.packageName)}`);
+    } catch (error) {
+      errorBox.textContent = error.message;
+      errorBox.classList.remove("hidden");
+      button.disabled = false;
+    }
+  });
 }
 
-async function createConnection(event) {
-  event.preventDefault();
-  const form = new FormData(event.currentTarget);
-  const purposes = form.getAll("purpose").map(String);
-  const body = {
-    name: form.get("name"),
-    kind: form.get("kind"),
-    baseUrl: form.get("baseUrl"),
-    ...(form.get("apiKey") ? { apiKey: form.get("apiKey") } : {}),
-    ...(form.get("defaultProjectId") ? { defaultProjectId: form.get("defaultProjectId") } : {}),
-    purposes,
-  };
+// --------------------------------------------------------------- login
+
+async function renderLogin(params) {
+  const view = $("#view");
+  const next = params.get("next") || "/";
+  if (state.user) {
+    navigate(`#${next.startsWith("/") ? next : "/"}`);
+    return;
+  }
+  const cfg = state.authConfig;
+  const registerLink =
+    cfg.platformPublicUrl && cfg.registerMode && cfg.registerMode !== "off"
+      ? `<a href="${esc(cfg.platformPublicUrl)}" target="_blank" rel="noopener noreferrer">前往 Agent 平台注册账号</a>`
+      : "";
+  view.innerHTML = `
+    <div class="auth-card">
+      <span class="brand-mark">AH</span>
+      <h1>登录 AgentHUB</h1>
+      <p>使用 Agent 平台账号登录，统一身份认证</p>
+      ${
+        cfg.authDisabled
+          ? `<div class="form-success">当前为本地开发模式（AGENTHUB_AUTH_DISABLED），已自动以本地管理员身份使用，无需登录。</div><div class="modal-actions"><a class="btn btn-primary" href="#/">返回首页</a></div>`
+          : `<form id="login-form" class="form-grid">
+              <div class="field-wrap"><label>用户名</label><input name="username" type="text" required autocomplete="username" placeholder="Agent 平台用户名" /></div>
+              <div class="field-wrap"><label>密码</label><input name="password" type="password" required autocomplete="current-password" placeholder="Agent 平台密码" /></div>
+              <div id="login-error" class="form-error hidden"></div>
+              <button class="btn btn-primary btn-lg" type="submit" style="width:100%">登录</button>
+            </form>`
+      }
+      <div class="auth-note">
+        AgentHUB 使用 Agent 平台账号认证，不保存你的密码。${registerLink ? `<br/>还没有账号？${registerLink}` : ""}
+        ${cfg.platformConfigured === false && !cfg.authDisabled ? `<br/><span style="color:var(--red)">当前未配置平台认证服务，请联系管理员。</span>` : ""}
+      </div>
+    </div>`;
+  const form = $("#login-form");
+  if (!form) return;
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const box = $("#login-error");
+    const button = form.querySelector('button[type="submit"]');
+    box.classList.add("hidden");
+    button.disabled = true;
+    try {
+      await api("/api/v1/auth/login", {
+        method: "POST",
+        body: { username: data.get("username"), password: data.get("password") },
+      });
+      await loadAuth();
+      toast("登录成功");
+      navigate(`#${next.startsWith("/") ? next : "/"}`);
+    } catch (error) {
+      box.textContent = error.message;
+      box.classList.remove("hidden");
+      button.disabled = false;
+    }
+  });
+}
+
+// ------------------------------------------------------------------ me
+
+async function renderMe(params) {
+  const view = $("#view");
+  if (!state.user) {
+    view.innerHTML = `
+      <div class="login-prompt">
+        <div class="big-icon">👤</div>
+        <h2>登录后查看个人中心</h2>
+        <p>管理你发布的 Agent、查看下载安装数据与收藏。</p>
+        <a class="btn btn-primary btn-lg" href="#/login?next=%2Fme">去登录</a>
+      </div>`;
+    return;
+  }
+  const tab = params.get("tab") === "likes" ? "likes" : "published";
+  const [mine, likes] = await Promise.all([
+    api("/api/v1/me/packages").then((p) => p.packages || []).catch(() => []),
+    api("/api/v1/me/likes").then((p) => p.packages || []).catch(() => []),
+  ]);
+  const items = tab === "likes" ? likes : mine;
+  const totals = mine.reduce(
+    (acc, pkg) => {
+      acc.downloads += Number(pkg.downloads || 0);
+      acc.installs += Number(pkg.installs || 0);
+      acc.likes += Number(pkg.likes || 0);
+      return acc;
+    },
+    { downloads: 0, installs: 0, likes: 0 },
+  );
+  view.innerHTML = `
+    <div class="page-wrap">
+      <div class="page-head">
+        <div><h1>个人中心</h1><p>${esc(state.user.username)} · ${state.user.role === "admin" ? "平台管理员" : "Agent 平台用户"}</p></div>
+        <a class="btn btn-primary" href="#/publish">+ 发布新 Agent</a>
+      </div>
+      <div class="stat-cards">
+        <div class="stat-card"><strong>${mine.length}</strong><span>我发布的 Agent</span></div>
+        <div class="stat-card"><strong>${totals.downloads} / ${totals.installs}</strong><span>下载 / 安装次数</span></div>
+        <div class="stat-card"><strong>${totals.likes}</strong><span>获得喜欢</span></div>
+      </div>
+      <div class="me-tabs">
+        <a class="me-tab${tab === "published" ? " active" : ""}" href="#/me?tab=published">我的发布（${mine.length}）</a>
+        <a class="me-tab${tab === "likes" ? " active" : ""}" href="#/me?tab=likes">我的收藏（${likes.length}）</a>
+      </div>
+      <div class="grid card-grid">${renderCardGrid(items, tab === "likes" ? "还没有收藏喜欢的 Agent" : "你还没有发布过 Agent，去分享第一个吧")}</div>
+    </div>`;
+}
+
+// ----------------------------------------------------------- workspace
+
+async function renderWorkspace(params) {
+  const view = $("#view");
+  if (!state.user || state.user.role !== "admin") {
+    view.innerHTML = `<div class="login-prompt"><div class="big-icon">🛠️</div><h2>管理台仅管理员可用</h2><p>请使用 Agent 平台管理员账号登录。</p><a class="btn btn-primary" href="#/">返回首页</a></div>`;
+    return;
+  }
+  const tab = ["imports", "connections", "runs", "audit"].includes(params.get("tab")) ? params.get("tab") : "imports";
+  state.workspaceTab = tab;
+  view.innerHTML = `
+    <div class="page-wrap">
+      <div class="page-head"><div><h1>管理台</h1><p>导入包管理、Agent 连接、运行测试与审计日志</p></div></div>
+      <div class="workspace-tabs">
+        ${[
+          ["imports", "导入包"],
+          ["connections", "Agent 连接"],
+          ["runs", "运行 / 测试"],
+          ["audit", "审计日志"],
+        ]
+          .map(([id, label]) => `<a class="workspace-tab${tab === id ? " active" : ""}" href="#/workspace?tab=${id}">${label}</a>`)
+          .join("")}
+      </div>
+      <div id="workspace-content"><div class="loading-block"><span class="spinner"></span> 加载中…</div></div>
+    </div>`;
   try {
-    const created = await api("/api/v1/connections", { method: "POST", body });
-    toast(`已创建连接 ${created.name}`);
-    event.currentTarget.reset();
-    await loadConnections();
+    if (tab === "imports") await renderWorkspaceImports();
+    else if (tab === "connections") await renderWorkspaceConnections();
+    else if (tab === "runs") await renderWorkspaceRuns();
+    else await renderWorkspaceAudit();
   } catch (error) {
     showError(error);
   }
 }
 
-// ---------------------------------------------------------------- runs
-async function loadRunsTab() {
-  await loadConnections();
-  const suitesPayload = await api("/api/v1/test-suites");
-  state.testSuites = suitesPayload.testSuites || [];
-  $("#run-suite").innerHTML = state.testSuites.length
-    ? state.testSuites.map((suite) => `<option value="${esc(suite.id)}">${esc(suite.name)} (${esc(suite.id.slice(0, 8))})</option>`).join("")
-    : `<option value="">（无测试套件，请先在下方创建）</option>`;
-  await loadRuns();
-}
-
-async function loadRuns() {
-  const payload = await api("/api/v1/runs");
-  const list = $("#run-list");
-  const runs = payload.runs || [];
-  if (runs.length === 0) {
-    list.innerHTML = `<p class="muted">暂无运行记录</p>`;
-    return;
-  }
-  list.innerHTML = runs
-    .map(
-      (run) => `
-      <div class="item${state.currentRunId === run.id ? " selected" : ""}" data-run="${esc(run.id)}">
-        <div class="title"><span>${esc(run.purpose)} · ${esc(run.id.slice(0, 8))}</span><span class="badge ${esc(run.status)}">${esc(run.status)}</span></div>
-        <div class="meta">${esc(run.createdAt)}${run.error ? ` · ${esc(run.error)}` : ""}</div>
-      </div>`,
-    )
-    .join("");
-  list.querySelectorAll("[data-run]").forEach((el) => el.addEventListener("click", () => openRun(el.dataset.run)));
-}
-
-async function createRun(event) {
-  event.preventDefault();
-  const form = new FormData(event.currentTarget);
-  const purpose = form.get("purpose");
-  const body = {
-    connectionId: form.get("connectionId"),
-    purpose,
-    uiPolicy: form.get("uiPolicy"),
-  };
-  if (purpose === "runtime-test") {
-    if (!form.get("testSuiteId")) {
-      toast("请先创建并选择测试套件", true);
+async function renderWorkspaceImports() {
+  const container = $("#workspace-content");
+  const payload = await api("/api/v1/imports").catch(() => ({ imports: [] }));
+  container.innerHTML = `
+    <div class="workspace-grid">
+      <div class="workspace-card">
+        <h3>管理员导入配置包</h3>
+        <p class="muted small">上传 zip 预览并校验，再应用为草稿或发布。</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input id="ws-import-file" type="file" accept=".zip,application/zip" />
+          <button id="ws-import-upload" class="btn btn-primary btn-sm" type="button">上传并预览</button>
+        </div>
+        <div id="ws-import-result" class="small" style="margin-top:10px"></div>
+      </div>
+      <div class="workspace-card">
+        <h3>最近导入（${payload.imports.length}）</h3>
+        <div class="ws-list">
+          ${payload.imports.length ? payload.imports.map((row) => `<div class="ws-row"><div class="main"><b>${esc(row.packageName || "(未知)")}@${esc(row.packageVersion || "?")}</b><br/><span class="muted">${esc(row.format)} · ${esc(row.status)} · ${formatDate(row.createdAt)}</span></div><span class="badge ${esc(row.status)}">${esc(row.status)}</span></div>`).join("") : `<span class="muted">暂无导入记录</span>`}
+        </div>
+      </div>
+    </div>`;
+  $("#ws-import-upload")?.addEventListener("click", async () => {
+    const file = $("#ws-import-file").files?.[0];
+    if (!file) {
+      toast("请选择 zip 文件", true);
       return;
     }
-    body.testSuiteId = form.get("testSuiteId");
-  } else {
-    body.prompt = form.get("prompt");
-  }
-  const packageName = String(form.get("packageName") || "").trim();
-  if (packageName) {
-    const [name, version] = packageName.split("@");
-    body.package = version ? { name, version } : { name };
-  }
-  try {
-    const created = await api("/api/v1/runs", { method: "POST", body });
-    toast(`已发起运行 ${created.run.id.slice(0, 8)}`);
-    await loadRuns();
-    await openRun(created.run.id, created.eventsUrl);
-  } catch (error) {
-    showError(error);
-  }
-}
-
-function toggleRunFields() {
-  const purpose = $("#run-purpose").value;
-  $("#prompt-field").classList.toggle("hidden", purpose === "runtime-test");
-  $("#suite-field").classList.toggle("hidden", purpose !== "runtime-test");
-}
-
-async function createTestSuite() {
-  const raw = $("#suite-json").value.trim();
-  let spec;
-  try {
-    spec = JSON.parse(raw);
-  } catch {
-    toast("测试套件必须是合法 JSON", true);
-    return;
-  }
-  try {
-    const suite = await api("/api/v1/test-suites", { method: "POST", body: { spec } });
-    $("#suite-message").textContent = `已保存：${suite.name} (${suite.id})`;
-    toast("测试套件已保存");
-    await loadRunsTab();
-  } catch (error) {
-    showError(error);
-  }
-}
-
-async function openRun(runId, eventsUrl) {
-  state.currentRunId = runId;
-  if (state.currentRunSource) {
-    state.currentRunSource.close();
-    state.currentRunSource = null;
-  }
-  const view = $("#run-view");
-  view.innerHTML = `<p class="muted">加载运行…</p>`;
-  try {
-    const { run } = await api(`/api/v1/runs/${encodeURIComponent(runId)}`);
-    renderRunDetail(run);
-    const log = $("#event-log");
-    // EventSource cannot set Authorization; use fetch streaming when a token is configured.
-    if (state.token) {
-      await streamEventsWithAuth(runId, log);
-    } else {
-      const es = new EventSource(eventsUrl || `/api/v1/runs/${encodeURIComponent(runId)}/events`);
-      state.currentRunSource = es;
-      es.onmessage = (event) => appendRunEvent(JSON.parse(event.data), log);
-      es.onerror = () => {
-        es.close();
-        if (state.currentRunSource === es) state.currentRunSource = null;
-        refreshRunDetail(runId);
-      };
-    }
-  } catch (error) {
-    showError(error);
-  }
-}
-
-function renderRunDetail(run) {
-  const view = $("#run-view");
-  const summary = run.summary ? `<pre>${esc(JSON.stringify(run.summary, null, 2))}</pre>` : "";
-  view.innerHTML = `
-    <div class="row" style="justify-content:space-between">
-      <div><b>${esc(run.id)}</b> ${versionBadge(run.status)} <span class="muted small">${esc(run.purpose)}</span></div>
-      <div class="row">
-        ${["queued", "running"].includes(run.status) ? `<button id="cancel-run" class="btn danger" type="button">取消运行</button>` : ""}
-        <button id="refresh-run" class="btn" type="button">刷新状态</button>
-      </div>
-    </div>
-    <dl class="kv">
-      <dt>连接</dt><dd>${esc(run.connectionId)}</dd>
-      <dt>会话</dt><dd>${esc(run.sessionId || "-")}</dd>
-      <dt>错误</dt><dd>${esc(run.error || "-")}</dd>
-    </dl>
-    ${summary}
-    <h3>事件</h3>
-    <div id="event-log" class="event-log"></div>
-  `;
-  view.querySelector("#cancel-run")?.addEventListener("click", async () => {
     try {
-      await api(`/api/v1/runs/${encodeURIComponent(run.id)}/cancel`, { method: "POST" });
-      toast("已请求取消");
-      await refreshRunDetail(run.id);
+      const result = await api(`/api/v1/imports?filename=${encodeURIComponent(file.name)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/zip" },
+        body: file,
+      });
+      const box = $("#ws-import-result");
+      box.innerHTML = `
+        <div class="issue ${result.validation?.ok ? "info" : "warning"}">${result.validation?.ok ? "校验通过" : "校验存在问题"}</div>
+        ${renderIssuesHtml(result.validation)}
+        <div style="display:flex;gap:6px;margin-top:8px">
+          <button class="btn btn-sm" id="ws-apply-draft" type="button">应用为草稿</button>
+          <button class="btn btn-primary btn-sm" id="ws-apply-publish" type="button">发布</button>
+        </div>`;
+      const apply = async (publish) => {
+        try {
+          const applied = await api(`/api/v1/imports/${encodeURIComponent(result.import.id)}/apply`, {
+            method: "POST",
+            body: { publish, replace: true },
+          });
+          toast(`已应用 ${applied.version.packageName}@${applied.version.version}`);
+          await renderWorkspaceImports();
+        } catch (error) {
+          showError(error);
+        }
+      };
+      $("#ws-apply-draft")?.addEventListener("click", () => apply(false));
+      $("#ws-apply-publish")?.addEventListener("click", () => apply(true));
     } catch (error) {
       showError(error);
     }
   });
-  view.querySelector("#refresh-run")?.addEventListener("click", () => refreshRunDetail(run.id));
 }
 
-async function refreshRunDetail(runId) {
-  try {
-    if (state.currentRunSource) {
-      state.currentRunSource.close();
-      state.currentRunSource = null;
+async function renderWorkspaceConnections() {
+  const container = $("#workspace-content");
+  const payload = await api("/api/v1/connections");
+  state.workspaceConnections = payload.connections || [];
+  container.innerHTML = `
+    <div class="workspace-grid">
+      <div class="workspace-card">
+        <h3>新增 Agent 连接</h3>
+        <form id="ws-conn-form" class="ws-form">
+          <label>名称 <input name="name" required placeholder="例如：测试 VM pi-web" /></label>
+          <div class="ws-form row2">
+            <label>类型 <select name="kind"><option value="pi-web">pi-web</option><option value="fake">fake（开发）</option></select></label>
+            <label>项目 ID <input name="defaultProjectId" placeholder="project id" /></label>
+          </div>
+          <label>WebUI 地址 <input name="baseUrl" required placeholder="http://127.0.0.1:30141" /></label>
+          <label>API Key <input name="apiKey" type="password" placeholder="sk_...（写入后不回显）" /></label>
+          <button class="btn btn-primary btn-sm" type="submit">创建连接</button>
+        </form>
+      </div>
+      <div class="workspace-card">
+        <h3>已配置连接（${state.workspaceConnections.length}）</h3>
+        <div class="ws-list">
+          ${state.workspaceConnections.length ? state.workspaceConnections.map((conn) => `
+            <div class="ws-row">
+              <div class="main"><b>${esc(conn.name)}</b> <span class="badge">${esc(conn.kind)}</span><br/><span class="muted">${esc(conn.baseUrl)} · Key ${conn.hasKey ? "已保存" : "未配置"} · ${conn.lastHealth ? (conn.lastHealth.ok ? "健康" : "异常") : "未测试"}</span></div>
+              <div style="display:flex;gap:6px"><button class="btn btn-sm" data-test-conn="${esc(conn.id)}" type="button">测试</button><button class="btn btn-danger btn-sm" data-del-conn="${esc(conn.id)}" type="button">删除</button></div>
+            </div>`).join("") : `<span class="muted">暂无连接</span>`}
+        </div>
+      </div>
+    </div>`;
+  $("#ws-conn-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    try {
+      await api("/api/v1/connections", {
+        method: "POST",
+        body: {
+          name: data.get("name"),
+          kind: data.get("kind"),
+          baseUrl: data.get("baseUrl"),
+          apiKey: data.get("apiKey") || undefined,
+          defaultProjectId: data.get("defaultProjectId") || undefined,
+        },
+      });
+      toast("连接已创建");
+      await renderWorkspaceConnections();
+    } catch (error) {
+      showError(error);
     }
-    const { run } = await api(`/api/v1/runs/${encodeURIComponent(runId)}`);
-    if (state.currentRunId === runId) {
-      renderRunDetail(run);
-      const log = $("#event-log");
-      if (state.token) await streamEventsWithAuth(runId, log);
-      else {
-        const es = new EventSource(`/api/v1/runs/${encodeURIComponent(runId)}/events`);
-        state.currentRunSource = es;
-        es.onmessage = (event) => appendRunEvent(JSON.parse(event.data), log);
-        es.onerror = () => {
-          es.close();
-          if (state.currentRunSource === es) state.currentRunSource = null;
-        };
+  });
+  $$("[data-test-conn]", container).forEach((button) =>
+    button.addEventListener("click", async () => {
+      try {
+        const health = await api(`/api/v1/connections/${encodeURIComponent(button.dataset.testConn)}/test`, { method: "POST" });
+        toast(health.ok ? "连接成功" : `连接失败：${health.error || "unknown"}`, !health.ok);
+        await renderWorkspaceConnections();
+      } catch (error) {
+        showError(error);
       }
+    }),
+  );
+  $$("[data-del-conn]", container).forEach((button) =>
+    button.addEventListener("click", async () => {
+      if (!confirm("删除该连接及保存的 API Key？")) return;
+      try {
+        await api(`/api/v1/connections/${encodeURIComponent(button.dataset.delConn)}`, { method: "DELETE" });
+        toast("已删除");
+        await renderWorkspaceConnections();
+      } catch (error) {
+        showError(error);
+      }
+    }),
+  );
+}
+
+async function renderWorkspaceRuns() {
+  const container = $("#workspace-content");
+  const [runsPayload, connPayload] = await Promise.all([
+    api("/api/v1/runs").catch(() => ({ runs: [] })),
+    api("/api/v1/connections").catch(() => ({ connections: [] })),
+  ]);
+  state.workspaceConnections = connPayload.connections || [];
+  const runs = runsPayload.runs || [];
+  container.innerHTML = `
+    <div class="workspace-grid">
+      <div class="workspace-card">
+        <h3>发起运行</h3>
+        <form id="ws-run-form" class="ws-form">
+          <label>连接 <select name="connectionId">${state.workspaceConnections.map((c) => `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.kind)})</option>`).join("") || `<option value="">（无连接）</option>`}</select></label>
+          <label>用途 <select name="purpose"><option value="invoke">invoke</option><option value="assistant">assistant</option></select></label>
+          <label>提示词 <textarea name="prompt" rows="4" required></textarea></label>
+          <button class="btn btn-primary btn-sm" type="submit">开始运行</button>
+        </form>
+        <div id="ws-run-view" class="small" style="margin-top:12px"></div>
+      </div>
+      <div class="workspace-card">
+        <h3>运行记录（${runs.length}）</h3>
+        <div class="ws-list">
+          ${runs.length ? runs.map((run) => `<div class="ws-row"><div class="main"><b>${esc(run.purpose)}</b> · ${esc(run.id.slice(0, 8))}<br/><span class="muted">${esc(run.status)} · ${formatDate(run.createdAt)}${run.error ? ` · ${esc(run.error)}` : ""}</span></div><button class="btn btn-sm" data-view-run="${esc(run.id)}" type="button">查看</button></div>`).join("") : `<span class="muted">暂无运行记录</span>`}
+        </div>
+      </div>
+    </div>`;
+  $("#ws-run-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    try {
+      const created = await api("/api/v1/runs", {
+        method: "POST",
+        body: { connectionId: data.get("connectionId"), purpose: data.get("purpose"), prompt: data.get("prompt") },
+      });
+      toast("已发起运行");
+      await showWorkspaceRun(created.run.id);
+      await renderWorkspaceRunsListOnly(created.run.id);
+    } catch (error) {
+      showError(error);
     }
-    await loadRuns();
+  });
+  $$("[data-view-run]", container).forEach((button) => button.addEventListener("click", () => showWorkspaceRun(button.dataset.viewRun)));
+}
+
+async function renderWorkspaceRunsListOnly() {
+  const payload = await api("/api/v1/runs").catch(() => ({ runs: [] }));
+  const list = $(".ws-list", $("#workspace-content"));
+  if (list) {
+    list.innerHTML = (payload.runs || []).map((run) => `<div class="ws-row"><div class="main"><b>${esc(run.purpose)}</b> · ${esc(run.id.slice(0, 8))}<br/><span class="muted">${esc(run.status)} · ${formatDate(run.createdAt)}${run.error ? ` · ${esc(run.error)}` : ""}</span></div><button class="btn btn-sm" data-view-run="${esc(run.id)}" type="button">查看</button></div>`).join("") || `<span class="muted">暂无运行记录</span>`;
+    $$("[data-view-run]", list).forEach((button) => button.addEventListener("click", () => showWorkspaceRun(button.dataset.viewRun)));
+  }
+}
+
+async function showWorkspaceRun(runId) {
+  const viewBox = $("#ws-run-view");
+  if (viewBox) viewBox.innerHTML = `<div class="loading-block"><span class="spinner"></span> 加载运行事件…</div>`;
+  try {
+    const { run } = await api(`/api/v1/runs/${encodeURIComponent(runId)}`);
+    const log = document.createElement("div");
+    log.className = "event-log";
+    const response = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/events`, { credentials: "same-origin" });
+    let text = "";
+    if (response.ok) text = await response.text();
+    const rows = text
+      .split("\n\n")
+      .map((block) => block.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).join("\n"))
+      .filter(Boolean)
+      .map((raw) => {
+        try {
+          return JSON.parse(raw);
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+    if (viewBox) {
+      viewBox.innerHTML = `<div style="margin-bottom:6px"><b>${esc(run.purpose)}</b> · ${esc(run.status)} <span class="muted">${esc(run.id)}</span></div>`;
+      viewBox.appendChild(log);
+      log.innerHTML = rows.length ? rows.map((row) => `<div class="ev ${esc(String(row.type || "").replaceAll(".", "\\."))}">#${esc(row.seq)} ${esc(row.type)}: ${esc(JSON.stringify(row.payload))}</div>`).join("") : `<span class="muted">暂无事件</span>`;
+    }
   } catch (error) {
     showError(error);
   }
 }
 
-function appendRunEvent(row, log) {
-  if (!log) return;
-  const type = row.type || row.payload?.type || "event";
-  const payload = row.payload ?? row;
-  const div = document.createElement("div");
-  div.className = `ev ${String(type).replaceAll(".", "\\.")}`;
-  if (state.token) div.textContent = `#${row.seq ?? ""} ${type}: ${JSON.stringify(payload)}`;
-  else div.textContent = `#${row.seq ?? ""} ${type}: ${JSON.stringify(payload)}`;
-  log.appendChild(div);
-  log.scrollTop = log.scrollHeight;
+async function renderWorkspaceAudit() {
+  const container = $("#workspace-content");
+  const payload = await api("/api/v1/audit?limit=100").catch(() => ({ events: [] }));
+  const events = payload.events || [];
+  container.innerHTML = `
+    <div class="workspace-card">
+      <h3>审计日志（${events.length}）</h3>
+      <div class="ws-list">
+        ${events.length ? events.map((event) => `<div class="ws-row"><div class="main"><b>${esc(event.action)}</b> · ${esc(event.actor)}<br/><span class="muted">${esc(event.at)} · ${esc(event.targetType || "")} ${esc(event.targetId || "")}${event.detail ? ` · ${esc(JSON.stringify(event.detail))}` : ""}</span></div><span class="badge">${esc(event.outcome)}</span></div>`).join("") : `<span class="muted">暂无审计事件</span>`}
+      </div>
+    </div>`;
 }
 
-async function streamEventsWithAuth(runId, log) {
-  if (!log) return;
-  const controller = new AbortController();
-  state.currentRunSource = { close: () => controller.abort() };
+// -------------------------------------------------------------- router
+
+function parseRoute() {
+  const raw = location.hash.replace(/^#\/?/, "");
+  const [pathPart, queryPart = ""] = raw.split("?");
+  const parts = pathPart.split("/").filter(Boolean);
+  return { path: `/${parts.join("/")}`, parts, params: new URLSearchParams(queryPart) };
+}
+
+async function route() {
+  if (state.eventSource) {
+    try {
+      state.eventSource.close();
+    } catch {
+      // ignore
+    }
+    state.eventSource = null;
+  }
+  state.route = parseRoute();
+  renderHeaderNav();
+  const view = $("#view");
+  const r = state.route;
   try {
-    const response = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/events`, {
-      headers: authHeaders({ Accept: "text/event-stream" }),
-      signal: controller.signal,
-    });
-    if (!response.ok || !response.body) return;
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let index = buffer.indexOf("\n\n");
-      while (index >= 0) {
-        const block = buffer.slice(0, index);
-        buffer = buffer.slice(index + 2);
-        const dataLines = block.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart());
-        if (dataLines.length) {
-          try {
-            const row = JSON.parse(dataLines.join("\n"));
-            appendRunEvent(row, log);
-          } catch {
-            // ignore malformed frame
-          }
-        }
-        index = buffer.indexOf("\n\n");
-      }
+    if (r.parts.length === 0) await renderHome();
+    else if (r.parts[0] === "packages") await loadPackages(r.params);
+    else if (r.parts[0] === "p" && r.parts[1]) await renderDetail(decodeURIComponent(r.parts[1]), r.params);
+    else if (r.parts[0] === "publish") await renderPublish(r.params);
+    else if (r.parts[0] === "login") await renderLogin(r.params);
+    else if (r.parts[0] === "me") await renderMe(r.params);
+    else if (r.parts[0] === "workspace") await renderWorkspace(r.params);
+    else {
+      view.innerHTML = `<div class="login-prompt"><div class="big-icon">🧭</div><h2>页面不存在</h2><p>返回 Agent 广场继续浏览。</p><a class="btn btn-primary" href="#/">返回首页</a></div>`;
     }
   } catch (error) {
-    if (!(error instanceof DOMException && error.name === "AbortError")) {
-      // stream aborted on purpose or network closed; refresh status separately
+    if (error.status === 401) {
+      navigate(`#/login?next=${encodeURIComponent(currentPathWithQuery())}`);
+      return;
     }
-  } finally {
-    if (state.currentRunSource?.close === controller.abort) state.currentRunSource = null;
-    const current = await api(`/api/v1/runs/${encodeURIComponent(runId)}`).catch(() => null);
-    if (current && state.currentRunId === runId) {
-      const statusEl = document.querySelector("#run-view .badge");
-      if (statusEl) statusEl.textContent = current.run.status;
-      await loadRuns();
-    }
+    view.innerHTML = `<div class="login-prompt"><div class="big-icon">😵</div><h2>加载失败</h2><p>${esc(error.message)}</p><button class="btn btn-primary" type="button" onclick="location.reload()">重试</button></div>`;
   }
+  window.scrollTo({ top: 0 });
 }
 
-// --------------------------------------------------------------- audit
-async function loadAudit() {
-  const payload = await api("/api/v1/audit?limit=100");
-  const list = $("#audit-list");
-  const events = payload.events || [];
-  if (events.length === 0) {
-    list.innerHTML = `<p class="muted">暂无审计事件</p>`;
-    return;
-  }
-  list.innerHTML = events
-    .map(
-      (event) => `
-      <div class="item">
-        <div class="title"><span>${esc(event.action)}</span><span class="badge ${esc(event.outcome)}">${esc(event.outcome)}</span></div>
-        <div class="meta">${esc(event.at)} · ${esc(event.actor)} · ${esc(event.targetType || "")} ${esc(event.targetId || "")}</div>
-        ${event.detail ? `<div class="meta">${esc(JSON.stringify(event.detail))}</div>` : ""}
-      </div>`,
-    )
-    .join("");
-}
-
-// ---------------------------------------------------------------- init
-function init() {
-  $("#api-token").value = state.token;
-  $("#save-token").addEventListener("click", () => {
-    state.token = $("#api-token").value.trim();
-    localStorage.setItem("agenthub_token", state.token);
-    toast("Token 已保存到本机浏览器");
+async function init() {
+  await loadAuth().catch(() => {});
+  const categories = await api("/api/v1/categories").catch(() => ({ categories: [] }));
+  state.categories = categories.categories || [];
+  $("#header-search-btn")?.addEventListener("click", () => {
+    if (state.route.path === "/") {
+      $("#hero-search-input")?.focus();
+    } else {
+      navigate("#/packages");
+    }
   });
-  $$("#tabs .tab").forEach((button) => button.addEventListener("click", () => switchTab(button.dataset.tab)));
-  $("#package-search").addEventListener("input", () => loadPackages().catch(showError));
-  $("#package-refresh").addEventListener("click", () => loadPackages().catch(showError));
-  $$("#search-suggestions [data-query]").forEach((button) =>
-    button.addEventListener("click", () => {
-      $("#package-search").value = button.dataset.query || "";
-      loadPackages().catch(showError);
-    }),
-  );
-  $("#import-upload").addEventListener("click", uploadImport);
-  $("#connection-form").addEventListener("submit", createConnection);
-  $("#run-form").addEventListener("submit", createRun);
-  $("#run-purpose").addEventListener("change", toggleRunFields);
-  $("#suite-create").addEventListener("click", createTestSuite);
-  $("#audit-refresh").addEventListener("click", () => loadAudit().catch(showError));
-  loadPackages().catch(showError);
+  window.addEventListener("hashchange", () => {
+    void route();
+  });
+  await route();
 }
 
-init();
+void init();

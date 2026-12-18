@@ -3,168 +3,56 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>AgentHUB</title>
+    <meta name="description" content="AgentHUB — 发现、下载、安装和分享 Agent 配置包" />
+    <title>AgentHUB · Agent 配置包社区</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
-    <header class="topbar">
-      <div class="brand">
-        <span class="logo">AH</span>
-        <div>
-          <h1>AgentHUB</h1>
-          <p>Agent 配置包仓库 · 入站导入 · Agent 接入验证工作台</p>
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="brand" href="#/" aria-label="AgentHUB 首页">
+          <span class="brand-mark">AH</span>
+          <span class="brand-text"><strong>AgentHUB</strong><small>Agent 广场</small></span>
+        </a>
+        <nav class="main-nav" aria-label="主导航">
+          <a href="#/" data-nav="home">发现</a>
+          <a href="#/packages" data-nav="packages">专家包</a>
+          <a href="#/publish" data-nav="publish">发布 Agent</a>
+          <a href="#/me" data-nav="me">我的</a>
+          <a href="#/workspace" data-nav="workspace" id="nav-workspace" class="hidden">管理台</a>
+        </nav>
+        <div class="header-actions">
+          <button id="header-search-btn" class="icon-btn" type="button" aria-label="搜索">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          </button>
+          <div id="auth-area" class="auth-area"></div>
         </div>
-      </div>
-      <div class="token-box">
-        <label for="api-token">API Token（可选）</label>
-        <input id="api-token" type="password" placeholder="AGENTHUB_API_TOKEN" autocomplete="off" />
-        <button id="save-token" class="btn ghost" type="button">保存</button>
       </div>
     </header>
 
-    <nav class="tabs" id="tabs">
-      <button data-tab="packages" class="tab active" type="button">配置包目录</button>
-      <button data-tab="imports" class="tab" type="button">导入</button>
-      <button data-tab="connections" class="tab" type="button">Agent 连接</button>
-      <button data-tab="runs" class="tab" type="button">运行 / 测试</button>
-      <button data-tab="audit" class="tab" type="button">审计</button>
-    </nav>
+    <main id="view" class="view"></main>
 
-    <main>
-      <section id="tab-packages" class="panel active">
-        <div class="toolbar">
-          <input id="package-search" type="search" placeholder="搜索 Agent：PPT、Excel、PDF、Web 测试、配置包检查…" />
-          <button id="package-refresh" class="btn" type="button">搜索 / 刷新</button>
-        </div>
-        <div class="row suggestions" id="search-suggestions">
-          <span class="muted small">试试：</span>
-          <button class="btn" type="button" data-query="PPT">PPT</button>
-          <button class="btn" type="button" data-query="Excel">Excel</button>
-          <button class="btn" type="button" data-query="PDF">PDF</button>
-          <button class="btn" type="button" data-query="Web 测试">Web 测试</button>
-          <button class="btn" type="button" data-query="配置包检查">配置包检查</button>
-          <button class="btn" type="button" data-query="">全部</button>
-        </div>
-        <div class="split">
-          <div class="card list-card">
-            <h2>配置包</h2>
-            <div id="package-list" class="list"></div>
-          </div>
-          <div class="card detail-card" id="package-detail">
-            <p class="muted">选择一个配置包查看版本、文件、校验与修复建议。</p>
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <div class="footer-brand">
+          <span class="brand-mark small">AH</span>
+          <div>
+            <strong>AgentHUB</strong>
+            <p>发现、下载、安装并分享经过校验的 Agent 配置包。</p>
           </div>
         </div>
-      </section>
+        <div class="footer-links">
+          <a href="#/packages">全部专家包</a>
+          <a href="#/publish">发布 Agent</a>
+          <a href="#/me">个人中心</a>
+          <a href="#/workspace" id="footer-workspace" class="hidden">管理台</a>
+        </div>
+        <p class="footer-note">账号由 Agent 平台统一认证 · 发布前自动校验包结构与安全规则</p>
+      </div>
+    </footer>
 
-      <section id="tab-imports" class="panel">
-        <div class="grid-2">
-          <div class="card">
-            <h2>导入外部配置包</h2>
-            <p class="muted">支持 zip：Claude Code Plugin、Agent Skills、AGENTS.md、.mcp.json、MCP server.json、APM、已规范 bundle。导入先进入预览，校验通过后才可应用。</p>
-            <div class="row">
-              <input id="import-file" type="file" accept=".zip,application/zip" />
-              <button id="import-upload" class="btn primary" type="button">上传并预览</button>
-            </div>
-            <div id="import-result" class="result"></div>
-          </div>
-          <div class="card">
-            <h2>最近导入</h2>
-            <div id="import-list" class="list"></div>
-          </div>
-        </div>
-      </section>
-
-      <section id="tab-connections" class="panel">
-        <div class="grid-2">
-          <div class="card">
-            <h2>新增 Agent 连接</h2>
-            <p class="muted">pi-web 连接需要 WebUI 地址、平台 API Key 与绑定嵌入产品的项目 id。API Key 只在服务端加密保存，不会回显。</p>
-            <form id="connection-form" class="form">
-              <label>名称 <input name="name" required placeholder="例如：测试 VM pi-web" /></label>
-              <label>类型
-                <select name="kind">
-                  <option value="pi-web">pi-web</option>
-                  <option value="fake">fake（仅开发/测试）</option>
-                </select>
-              </label>
-              <label>WebUI 地址 <input name="baseUrl" required placeholder="http://127.0.0.1:30141" /></label>
-              <label>API Key <input name="apiKey" type="password" autocomplete="off" placeholder="sk_...（写入后不回显）" /></label>
-              <label>项目 ID（嵌入项目） <input name="defaultProjectId" placeholder="project id" /></label>
-              <label>用途
-                <div class="checks">
-                  <label><input type="checkbox" name="purpose" value="invoke" checked /> invoke</label>
-                  <label><input type="checkbox" name="purpose" value="assistant" checked /> assistant</label>
-                  <label><input type="checkbox" name="purpose" value="runtime-test" checked /> runtime-test</label>
-                  <label><input type="checkbox" name="purpose" value="fix" checked /> fix</label>
-                  <label><input type="checkbox" name="purpose" value="validate" checked /> validate</label>
-                </div>
-              </label>
-              <button class="btn primary" type="submit">创建连接</button>
-            </form>
-          </div>
-          <div class="card">
-            <h2>已配置连接</h2>
-            <div id="connection-list" class="list"></div>
-          </div>
-        </div>
-      </section>
-
-      <section id="tab-runs" class="panel">
-        <div class="grid-2">
-          <div class="card">
-            <h2>发起运行</h2>
-            <form id="run-form" class="form">
-              <label>连接 <select name="connectionId" id="run-connection" required></select></label>
-              <label>用途
-                <select name="purpose" id="run-purpose">
-                  <option value="invoke">invoke（直接调用）</option>
-                  <option value="assistant">assistant（辅助）</option>
-                  <option value="runtime-test">runtime-test（运行测试套件）</option>
-                </select>
-              </label>
-              <label id="prompt-field">提示词 <textarea name="prompt" rows="4" placeholder="向 Agent 发送的消息"></textarea></label>
-              <label id="suite-field" class="hidden">测试套件 <select name="testSuiteId" id="run-suite"></select></label>
-              <label>UI 请求策略
-                <select name="uiPolicy">
-                  <option value="deny">deny（拒绝并继续）</option>
-                  <option value="needs-human">needs-human（标记需人工）</option>
-                  <option value="auto-approve">auto-approve（仅确认/选择）</option>
-                </select>
-              </label>
-              <label>包上下文（可选） <input name="packageName" placeholder="name 或 name@version" /></label>
-              <button class="btn primary" type="submit">开始运行</button>
-            </form>
-            <hr />
-            <h3>创建测试套件</h3>
-            <textarea id="suite-json" rows="8" placeholder='{"schemaVersion":1,"name":"smoke","cases":[{"id":"one","prompt":"...","expect":[{"type":"no_error"}]}]}'></textarea>
-            <button id="suite-create" class="btn" type="button">保存测试套件</button>
-            <div id="suite-message" class="muted small"></div>
-          </div>
-          <div class="card">
-            <h2>运行记录</h2>
-            <div id="run-list" class="list"></div>
-          </div>
-        </div>
-        <div class="card" id="run-detail">
-          <h2>运行详情 / 事件</h2>
-          <div id="run-view">
-            <p class="muted">选择一次运行，或从左侧发起新运行。</p>
-          </div>
-        </div>
-      </section>
-
-      <section id="tab-audit" class="panel">
-        <div class="card">
-          <div class="toolbar">
-            <h2>审计日志</h2>
-            <button id="audit-refresh" class="btn" type="button">刷新</button>
-          </div>
-          <div id="audit-list" class="list"></div>
-        </div>
-      </section>
-    </main>
-
-    <div id="toast" class="toast hidden"></div>
+    <div id="modal-root"></div>
+    <div id="toast" class="toast hidden" role="status"></div>
     <script src="/app.js" type="module"></script>
   </body>
 </html>

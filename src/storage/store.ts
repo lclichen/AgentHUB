@@ -37,6 +37,8 @@ export type ImportRow = {
   createdAt: string;
   appliedAt: string | null;
   actor: string | null;
+  ownerId?: number | null;
+  ownerUsername?: string | null;
 };
 export type ConnectionRow = {
   id: string;
@@ -109,6 +111,31 @@ export type AuditRow = {
   targetId: string | null;
   outcome: string;
   detail: Record<string, unknown> | null;
+};
+export type PackageMetaRow = {
+  packageName: string;
+  ownerId: number;
+  ownerUsername: string;
+  category: string;
+  icon: string | null;
+  downloads: number;
+  installs: number;
+  likes: number;
+  featured: boolean;
+  titleOverride: string | null;
+  descriptionOverride: string | null;
+  tagsOverride: string[] | null;
+  createdAt: string;
+  updatedAt: string;
+};
+export type SessionRow = {
+  sidHash: string;
+  userId: number;
+  username: string;
+  role: string;
+  email: string | null;
+  createdAt: string;
+  expiresAt: string;
 };
 
 function parseJson<T>(value: unknown, fallback: T): T {
@@ -183,7 +210,9 @@ export class HubStore {
         status TEXT NOT NULL,
         created_at TEXT NOT NULL,
         applied_at TEXT,
-        actor TEXT
+        actor TEXT,
+        owner_id INTEGER,
+        owner_username TEXT
       );
       CREATE TABLE IF NOT EXISTS connections (
         id TEXT PRIMARY KEY,
@@ -269,7 +298,46 @@ export class HubStore {
         outcome TEXT NOT NULL,
         detail_json TEXT
       );
+      CREATE TABLE IF NOT EXISTS package_meta (
+        package_name TEXT PRIMARY KEY COLLATE NOCASE,
+        owner_id INTEGER NOT NULL DEFAULT 0,
+        owner_username TEXT NOT NULL DEFAULT 'AgentHUB 官方',
+        category TEXT NOT NULL DEFAULT 'productivity',
+        icon TEXT,
+        downloads INTEGER NOT NULL DEFAULT 0,
+        installs INTEGER NOT NULL DEFAULT 0,
+        likes INTEGER NOT NULL DEFAULT 0,
+        featured INTEGER NOT NULL DEFAULT 0,
+        title_override TEXT,
+        description_override TEXT,
+        tags_override_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS package_likes (
+        package_name TEXT NOT NULL COLLATE NOCASE,
+        user_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (package_name, user_id)
+      );
+      CREATE TABLE IF NOT EXISTS sessions (
+        sid_hash TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        username TEXT NOT NULL,
+        role TEXT NOT NULL,
+        email TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
     `);
+    this.ensureColumn("imports", "owner_id", "INTEGER");
+    this.ensureColumn("imports", "owner_username", "TEXT");
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: unknown }>;
+    if (rows.some((row) => row.name === column)) return;
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
 
   // ------------------------------------------------------------- packages
@@ -408,8 +476,8 @@ export class HubStore {
     const createdAt = nowIso();
     this.db
       .prepare(
-        `INSERT INTO imports(id, format, filename, source_path, source_digest, digest, package_name, package_version, report_json, staged_ref, status, created_at, applied_at, actor)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+        `INSERT INTO imports(id, format, filename, source_path, source_digest, digest, package_name, package_version, report_json, staged_ref, status, created_at, applied_at, actor, owner_id, owner_username)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
       )
       .run(
         id,
@@ -425,6 +493,8 @@ export class HubStore {
         input.status,
         createdAt,
         input.actor ?? null,
+        input.ownerId ?? null,
+        input.ownerUsername ?? null,
       );
     return this.getImport(id)!;
   }
@@ -445,6 +515,8 @@ export class HubStore {
       createdAt: String(raw.created_at),
       appliedAt: typeof raw.applied_at === "string" ? raw.applied_at : null,
       actor: typeof raw.actor === "string" ? raw.actor : null,
+      ownerId: typeof raw.owner_id === "number" ? raw.owner_id : null,
+      ownerUsername: typeof raw.owner_username === "string" ? raw.owner_username : null,
     };
   }
 
@@ -818,6 +890,190 @@ export class HubStore {
       .prepare("INSERT INTO audit_events(id, at, actor, action, target_type, target_id, outcome, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
       .run(row.id, row.at, row.actor, row.action, row.targetType, row.targetId, row.outcome, row.detail ? JSON.stringify(row.detail) : null);
     return row;
+  }
+
+  // ---------------------------------------------------------- package meta
+
+  private metaFromRow(raw: Record<string, unknown>): PackageMetaRow {
+    return {
+      packageName: String(raw.package_name),
+      ownerId: Number(raw.owner_id ?? 0),
+      ownerUsername: String(raw.owner_username ?? "AgentHUB 官方"),
+      category: String(raw.category ?? "productivity"),
+      icon: typeof raw.icon === "string" ? raw.icon : null,
+      downloads: Number(raw.downloads ?? 0),
+      installs: Number(raw.installs ?? 0),
+      likes: Number(raw.likes ?? 0),
+      featured: Number(raw.featured) !== 0,
+      titleOverride: typeof raw.title_override === "string" ? raw.title_override : null,
+      descriptionOverride: typeof raw.description_override === "string" ? raw.description_override : null,
+      tagsOverride: raw.tags_override_json ? parseJson<string[] | null>(raw.tags_override_json, null) : null,
+      createdAt: String(raw.created_at),
+      updatedAt: String(raw.updated_at),
+    };
+  }
+
+  ensurePackageMeta(
+    packageName: string,
+    defaults: Partial<Pick<PackageMetaRow, "ownerId" | "ownerUsername" | "category" | "icon" | "featured">> = {},
+  ): PackageMetaRow {
+    const existing = this.getPackageMeta(packageName);
+    if (existing) return existing;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO package_meta(package_name, owner_id, owner_username, category, icon, downloads, installs, likes, featured, title_override, description_override, tags_override_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, NULL, NULL, NULL, ?, ?)`,
+      )
+      .run(
+        packageName,
+        defaults.ownerId ?? 0,
+        defaults.ownerUsername ?? "AgentHUB 官方",
+        defaults.category ?? "productivity",
+        defaults.icon ?? null,
+        defaults.featured ? 1 : 0,
+        now,
+        now,
+      );
+    return this.getPackageMeta(packageName)!;
+  }
+
+  getPackageMeta(packageName: string): PackageMetaRow | null {
+    const row = this.db.prepare("SELECT * FROM package_meta WHERE package_name = ?").get(packageName) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.metaFromRow(row) : null;
+  }
+
+  updatePackageMeta(
+    packageName: string,
+    patch: Partial<
+      Pick<
+        PackageMetaRow,
+        | "ownerId"
+        | "ownerUsername"
+        | "category"
+        | "icon"
+        | "featured"
+        | "titleOverride"
+        | "descriptionOverride"
+        | "tagsOverride"
+      >
+    >,
+  ): PackageMetaRow | null {
+    const existing = this.getPackageMeta(packageName);
+    if (!existing) return null;
+    const next = { ...existing, ...patch, updatedAt: nowIso() };
+    this.db
+      .prepare(
+        `UPDATE package_meta SET owner_id = ?, owner_username = ?, category = ?, icon = ?, featured = ?,
+           title_override = ?, description_override = ?, tags_override_json = ?, updated_at = ? WHERE package_name = ?`,
+      )
+      .run(
+        next.ownerId,
+        next.ownerUsername,
+        next.category,
+        next.icon,
+        next.featured ? 1 : 0,
+        next.titleOverride,
+        next.descriptionOverride,
+        next.tagsOverride ? JSON.stringify(next.tagsOverride) : null,
+        next.updatedAt,
+        packageName,
+      );
+    return this.getPackageMeta(packageName);
+  }
+
+  incrementPackageStat(packageName: string, field: "downloads" | "installs" | "likes", delta = 1): PackageMetaRow {
+    this.ensurePackageMeta(packageName);
+    const column = field === "downloads" ? "downloads" : field === "installs" ? "installs" : "likes";
+    this.db
+      .prepare(`UPDATE package_meta SET ${column} = MAX(0, ${column} + ?), updated_at = ? WHERE package_name = ?`)
+      .run(delta, nowIso(), packageName);
+    return this.getPackageMeta(packageName)!;
+  }
+
+  isPackageLiked(packageName: string, userId: number): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS ok FROM package_likes WHERE package_name = ? AND user_id = ?")
+      .get(packageName, userId);
+    return Boolean(row);
+  }
+
+  togglePackageLike(packageName: string, userId: number): { liked: boolean; likes: number } {
+    this.ensurePackageMeta(packageName);
+    const existing = this.isPackageLiked(packageName, userId);
+    if (existing) {
+      this.db.prepare("DELETE FROM package_likes WHERE package_name = ? AND user_id = ?").run(packageName, userId);
+    } else {
+      this.db
+        .prepare("INSERT OR IGNORE INTO package_likes(package_name, user_id, created_at) VALUES (?, ?, ?)")
+        .run(packageName, userId, nowIso());
+    }
+    const meta = this.incrementPackageStat(packageName, "likes", existing ? -1 : 1);
+    return { liked: !existing, likes: meta.likes };
+  }
+
+  listLikedPackageNames(userId: number): string[] {
+    const rows = this.db
+      .prepare("SELECT package_name FROM package_likes WHERE user_id = ? ORDER BY created_at DESC")
+      .all(userId) as Array<{ package_name?: unknown }>;
+    return rows.map((row) => String(row.package_name));
+  }
+
+  // -------------------------------------------------------------- sessions
+
+  createSession(input: {
+    sidHash: string;
+    userId: number;
+    username: string;
+    role: string;
+    email?: string | null;
+    createdAt?: string;
+    expiresAt: string;
+  }): void {
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO sessions(sid_hash, user_id, username, role, email, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        input.sidHash,
+        input.userId,
+        input.username,
+        input.role,
+        input.email ?? null,
+        input.createdAt ?? nowIso(),
+        input.expiresAt,
+      );
+  }
+
+  getSession(sidHash: string): SessionRow | null {
+    const row = this.db.prepare("SELECT * FROM sessions WHERE sid_hash = ?").get(sidHash) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    const session: SessionRow = {
+      sidHash: String(row.sid_hash),
+      userId: Number(row.user_id),
+      username: String(row.username),
+      role: String(row.role),
+      email: typeof row.email === "string" ? row.email : null,
+      createdAt: String(row.created_at),
+      expiresAt: String(row.expires_at),
+    };
+    if (Date.parse(session.expiresAt) <= Date.now()) {
+      this.deleteSession(sidHash);
+      return null;
+    }
+    return session;
+  }
+
+  deleteSession(sidHash: string): void {
+    this.db.prepare("DELETE FROM sessions WHERE sid_hash = ?").run(sidHash);
+  }
+
+  pruneSessions(now = new Date().toISOString()): void {
+    this.db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now);
   }
 
   listAudit(limit = 100): AuditRow[] {

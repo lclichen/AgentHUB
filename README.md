@@ -2,7 +2,7 @@
 
 内部 **Agent 配置包枢纽 + Agent 接入验证工作台**。
 
-> 状态：**2026-12-17 路线图 Phase 0–3 MVP 已实现**（入站导入、目录/版本/导出 API、SQLite 存储、连接凭证库、pi-web 连接器、运行/SSE、测试编排、Agent 修复草案、Web 工作台）。Phase 4 与“pi-web 受限服务凭证”仍未实施，详见 [docs/04-roadmap.md](./docs/04-roadmap.md)。
+> 状态：**面向普通用户的 Agent 广场（2026-12-18）**：支持平台账号登录、浏览/搜索/下载/安装/收藏 Agent 配置包，登录用户可上传发布自己的配置包并管理展示信息；同时保留 Phase 1–3 的导入/连接/运行/测试/修复/审计管理台。Phase 4 与“pi-web 受限服务凭证”仍未实施，详见 [docs/04-roadmap.md](./docs/04-roadmap.md)。
 > 接手开发前请先读 [AGENTS.md](./AGENTS.md) 和 [docs/00-project-map.md](./docs/00-project-map.md)。
 
 ## 定位
@@ -40,8 +40,9 @@ AgentHUB 自身承担：
 - **Web 工作台**（`public/`：原生 HTML/CSS/JS，无构建步骤）
   - 配置包目录/详情/文件预览/校验/发布/导出/修复建议
   - 导入上传与预览、连接管理、运行与测试套件、事件日志、审计
+- **普通用户广场与平台身份认证**：`POST /api/v1/auth/login` 服务端代理 Agent 平台（sandbox-platform）登录，签发 HttpOnly 会话 cookie；首页/专家包分类/搜索/详情、README 渲染、文件预览、下载统计、一键安装指引、喜欢/收藏；登录用户上传 zip 预览校验后发布、更新版本、编辑展示信息（名称占用与官方保留校验）；管理台保留连接/运行/测试/审计。
 - **内置种子配置包与搜索**：启动时自动从 `seeds/` 导入 7 个内置 Agent 配置包（PPT/Excel/Word/PDF 来自 ZCode 官方技能，另有 skill-creator、web-ui-tester、bundle-reviewer）；`GET /api/v1/search?q=...` 支持中英文排序检索（同时别名 `/api/v1/packages/search`），工作台带快捷搜索。
-- 42 个测试 + `tsc --noEmit` 通过；`main` 为 Phase 0 基线提交，`dev` 为当前开发分支。
+- 43 个测试 + `tsc --noEmit` 通过；`main` 为 Phase 0 基线提交，`dev` 为当前开发分支。
 
 **尚未实现 / 明确限制**：
 
@@ -63,20 +64,21 @@ npm run cli -- import <sourceDir|source.zip> --out <outDir> --json
 npm run cli -- import-marketplace <sourceDir> --out <outDir> --json
 npm run cli -- validate <outDir>
 
-# 启动 AgentHUB 服务 + Web 工作台（默认 http://127.0.0.1:8791）
-AGENTHUB_MASTER_KEY="至少8位的随机串" npm run serve
-# 可选：
-#   AGENTHUB_DATA_DIR=./data             数据目录（SQLite/artifacts/staging）
-#   AGENTHUB_API_TOKEN=...               保护 /api/v1/*（/health 仍公开）
-#   AGENTHUB_PORT=8791 / AGENTHUB_HOST=127.0.0.1
-#   AGENTHUB_IMPORT_ROOTS=/path/a,/path/b 允许 HTTP 按目录路径导入的根目录（默认禁用）
+# 启动 AgentHUB 服务 + Agent 广场（默认 http://127.0.0.1:8791）
+# 默认使用 http://127.0.0.1:3000 的 Agent 平台做账号认证；平台不在本机时配置 AGENTHUB_PLATFORM_URL
+AGENTHUB_MASTER_KEY="至少8位的随机串" AGENTHUB_PLATFORM_URL="http://127.0.0.1:3000" npm run serve
+# 本地只看界面可临时跳过登录（生产不要用）：
+#   AGENTHUB_AUTH_DISABLED=1 npm run serve
+# 其它环境变量见 .env.example（AGENTHUB_API_TOKEN / AGENTHUB_PLATFORM_PUBLIC_URL /
+#   AGENTHUB_IMPORT_ROOTS / AGENTHUB_COOKIE_SECURE 等）
 ```
 
 注意：
 
 - Node ≥ 22.19（`--experimental-strip-types`、`node:sqlite`）。
 - 连接 API Key 只在服务端加密存储（`AGENTHUB_MASTER_KEY`，至少 8 字符；请使用高强度随机值）；API 响应只返回 `hasKey`/`keyHint`。
-- `/health` 无需 token；配置 `AGENTHUB_API_TOKEN` 后所有 `/api/v1/*` 需要 `Authorization: Bearer <token>`。生产部署请置于可信网络/反向代理后。
+- `/health` 无需 token；配置 `AGENTHUB_API_TOKEN` 后所有 `/api/v1/*` 需要 `Authorization: Bearer <token>` 或已登录会话。生产部署请置于可信网络/反向代理后。
+- 登录使用 Agent 平台账号：AgentHUB 不保存密码，登录成功后签发 `agenthub_sid` HttpOnly 会话 cookie（默认 7 天）。平台地址默认 `http://127.0.0.1:3000`（sandbox-platform），用 `AGENTHUB_PLATFORM_URL` 覆盖；`AGENTHUB_PLATFORM_PUBLIC_URL` 用于登录页“注册账号”链接。
 - 输出 bundle 的 `.pi/bundle.json` 中 `source` 字段是 AgentHUB 草案字段；pi-web 当前格式 v3 只读取已知字段并忽略未知字段。
 
 ## 文档索引
@@ -116,7 +118,9 @@ agenthub/
     services/hub.ts          业务编排（导入/包/连接/运行/测试/修复/审计）
     server/app.ts            HTTP API + SSE + 静态工作台服务
   seeds/                     内置种子配置包（7 个，含 ZCode 官方 Office/PDF 技能与自建检查助手）
-  test/                      node:test 测试（42 个）
+  src/auth/                  Agent 平台登录代理（sandbox-platform /api/v1/auth/*）
+  src/categories.ts          应用分类与自动归类
+  test/                      node:test 测试（43 个）
 ```
 
 ## 相关项目（相对路径）

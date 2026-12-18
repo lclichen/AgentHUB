@@ -39,6 +39,7 @@ test("HTTP server exposes import, package, connection, run, SSE and export APIs"
     masterKey: "http-test-master-key",
     allowedImportRoots: [dataDir],
     allowFakeConnector: true,
+    authDisabled: true,
     connectorFactory: (config) => new FakeConnector({ config }),
   });
   t.after(async () => {

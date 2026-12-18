@@ -1,0 +1,9 @@
+{
+  "office-presentations": { "category": "office", "icon": "📽️", "featured": true },
+  "office-spreadsheets": { "category": "office", "icon": "📊", "featured": true },
+  "office-documents": { "category": "office", "icon": "📝", "featured": false },
+  "pdf-toolkit": { "category": "office", "icon": "📄", "featured": true },
+  "skill-creator": { "category": "dev", "icon": "🧩", "featured": false },
+  "web-ui-tester": { "category": "testing", "icon": "🧪", "featured": false },
+  "bundle-reviewer": { "category": "dev", "icon": "🛡️", "featured": false }
+}

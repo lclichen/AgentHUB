@@ -6,6 +6,7 @@ import { ServiceError } from "../errors.ts";
 import { HubService, type HubServiceOptions } from "../services/hub.ts";
 import type { ImportFormat } from "../importer/types.ts";
 import type { RunEventRow } from "../storage/store.ts";
+import type { AuthUser } from "../auth/platform-auth.ts";
 
 export interface HubServerOptions extends HubServiceOptions {
   port?: number;
@@ -131,12 +132,66 @@ function actorFrom(req: IncomingMessage): string {
   return "local";
 }
 
+const SESSION_COOKIE = "agenthub_sid";
+const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function parseCookie(header: string | undefined, name: string): string | null {
+  if (!header) return null;
+  for (const part of header.split(";")) {
+    const index = part.indexOf("=");
+    if (index < 0) continue;
+    if (part.slice(0, index).trim() === name) {
+      const value = part.slice(index + 1).trim();
+      return value || null;
+    }
+  }
+  return null;
+}
+
+function sessionCookieHeader(sid: string): string {
+  const secure = ["1", "true", "yes", "on"].includes((process.env.AGENTHUB_COOKIE_SECURE ?? "").toLowerCase());
+  return `${SESSION_COOKIE}=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_MAX_AGE_SECONDS}${secure ? "; Secure" : ""}`;
+}
+
+function clearSessionCookieHeader(): string {
+  return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+}
+
+function clientIp(req: IncomingMessage): string {
+  const forwarded = req.headers["x-forwarded-for"];
+  if (typeof forwarded === "string" && forwarded.trim()) return forwarded.split(",")[0].trim();
+  return req.socket.remoteAddress ?? "unknown";
+}
+
+function allowLoginAttempt(key: string): boolean {
+  const now = Date.now();
+  if (loginAttempts.size > 5000) {
+    for (const [entryKey, entry] of loginAttempts) if (entry.resetAt <= now) loginAttempts.delete(entryKey);
+  }
+  const current = loginAttempts.get(key);
+  if (!current || current.resetAt <= now) {
+    loginAttempts.set(key, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (current.count >= 10) return false;
+  current.count += 1;
+  return true;
+}
+
+function requireAdmin(hub: HubService, user: AuthUser | null): AuthUser {
+  const actor = hub.requireUser(user);
+  if (actor.role !== "admin") throw new ServiceError(403, "需要管理员权限", { code: "forbidden" });
+  return actor;
+}
+
 type RouteHandler = (
   req: IncomingMessage,
   res: ServerResponse,
   match: RegExpExecArray,
   actor: string,
   hub: HubService,
+  user: AuthUser | null,
 ) => Promise<void> | void;
 
 interface Route {
@@ -155,11 +210,43 @@ function buildRoutes(): Route[] {
     sendJson(res, 200, { status: "ok", name: "agenthub", version: "0.2.0" });
   });
 
+  // ---------------------------------------------------------------- auth
+  add("GET", /^\/api\/v1\/auth\/config$/, async (_req, res, _m, _a, hub) => {
+    sendJson(res, 200, await hub.getAuthConfig());
+  });
+  add("POST", /^\/api\/v1\/auth\/login$/, async (req, res, _m, _a, hub) => {
+    const ip = clientIp(req);
+    if (!allowLoginAttempt(`ip:${ip}`)) {
+      throw new ServiceError(429, "登录尝试过于频繁，请稍后再试", { code: "rate_limited" });
+    }
+    const body = await readJson(req);
+    const username = typeof body.username === "string" ? body.username.trim() : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    if (!username || !password) throw new ServiceError(400, "用户名和密码不能为空");
+    if (!allowLoginAttempt(`user:${ip}:${username.toLowerCase()}`)) {
+      throw new ServiceError(429, "登录尝试过于频繁，请稍后再试", { code: "rate_limited" });
+    }
+    const result = await hub.loginWithPlatform(username, password);
+    res.setHeader("Set-Cookie", sessionCookieHeader(result.sid));
+    sendJson(res, 200, { user: result.user, expiresAt: result.expiresAt });
+  });
+  add("GET", /^\/api\/v1\/auth\/me$/, (_req, res, _m, _a, _h, user) => {
+    sendJson(res, 200, { authenticated: Boolean(user), user: user ?? null });
+  });
+  add("POST", /^\/api\/v1\/auth\/logout$/, (req, res, _m, _a, hub, user) => {
+    const sid = parseCookie(req.headers.cookie, SESSION_COOKIE);
+    hub.logoutSession(sid, user);
+    res.setHeader("Set-Cookie", clearSessionCookieHeader());
+    sendJson(res, 200, { ok: true });
+  });
+
   // ------------------------------------------------------------- imports
-  add("GET", /^\/api\/v1\/imports$/, (_req, res, _m, _a, hub) => {
+  add("GET", /^\/api\/v1\/imports$/, (_req, res, _m, _a, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, { imports: hub.listImports(100) });
   });
-  add("POST", /^\/api\/v1\/imports$/, async (req, res, _m, actor, hub) => {
+  add("POST", /^\/api\/v1\/imports$/, async (req, res, _m, actor, hub, user) => {
+    requireAdmin(hub, user);
     const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
     if (contentType.includes("application/json")) {
       const body = await readJson(req, DEFAULT_MAX_JSON);
@@ -180,10 +267,12 @@ function buildRoutes(): Route[] {
     const staged = await hub.previewImportZip(buffer, { filename: filename ?? undefined, format, actor });
     sendJson(res, 201, staged);
   });
-  add("GET", /^\/api\/v1\/imports\/([^/]+)$/, (_req, res, match, _a, hub) => {
+  add("GET", /^\/api\/v1\/imports\/([^/]+)$/, (_req, res, match, _a, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, hub.describeImport(decodeSegment(match[1])));
   });
-  add("POST", /^\/api\/v1\/imports\/([^/]+)\/apply$/, async (req, res, match, actor, hub) => {
+  add("POST", /^\/api\/v1\/imports\/([^/]+)\/apply$/, async (req, res, match, actor, hub, user) => {
+    requireAdmin(hub, user);
     const body = await readJson(req);
     const result = hub.applyImport(decodeSegment(match[1]), {
       publish: body.publish === true,
@@ -192,10 +281,12 @@ function buildRoutes(): Route[] {
     });
     sendJson(res, 200, result);
   });
-  add("POST", /^\/api\/v1\/imports\/([^/]+)\/discard$/, (_req, res, match, actor, hub) => {
+  add("POST", /^\/api\/v1\/imports\/([^/]+)\/discard$/, (_req, res, match, actor, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, { import: hub.discardImport(decodeSegment(match[1]), actor) });
   });
-  add("DELETE", /^\/api\/v1\/imports\/([^/]+)$/, (_req, res, match, actor, hub) => {
+  add("DELETE", /^\/api\/v1\/imports\/([^/]+)$/, (_req, res, match, actor, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, { import: hub.discardImport(decodeSegment(match[1]), actor) });
   });
 
@@ -209,10 +300,37 @@ function buildRoutes(): Route[] {
         q: query.get("q") ?? undefined,
         tag: query.get("tag") ?? undefined,
         status: query.get("status") ?? undefined,
+        category: query.get("category") ?? undefined,
+        sort: query.get("sort") ?? undefined,
         limit: Number(query.get("limit") ?? 20),
       }),
     );
   };
+  add("GET", /^\/api\/v1\/categories$/, (_req, res, _m, _a, hub) => {
+    sendJson(res, 200, hub.getCategories());
+  });
+  add("GET", /^\/api\/v1\/me\/packages$/, (_req, res, _m, _a, hub, user) => {
+    sendJson(res, 200, { packages: hub.myPackages(user) });
+  });
+  add("GET", /^\/api\/v1\/me\/likes$/, (_req, res, _m, _a, hub, user) => {
+    sendJson(res, 200, { packages: hub.myLikes(user) });
+  });
+  add("POST", /^\/api\/v1\/publish\/preview$/, async (req, res, _m, _a, hub, user) => {
+    hub.requireUser(user);
+    const buffer = await readBody(req, DEFAULT_MAX_UPLOAD);
+    if (buffer.length === 0) throw new ServiceError(400, "上传内容为空");
+    const query = new URL(req.url ?? "/", "http://localhost").searchParams;
+    const filename = query.get("filename") ?? (typeof req.headers["x-filename"] === "string" ? req.headers["x-filename"] : undefined);
+    const result = await hub.previewPublishZip(buffer, { filename: filename ?? undefined, user });
+    sendJson(res, 201, result);
+  });
+  add("POST", /^\/api\/v1\/publish$/, async (req, res, _m, _a, hub, user) => {
+    const body = await readJson(req);
+    const importId = typeof body.importId === "string" ? body.importId.trim() : "";
+    if (!importId) throw new ServiceError(400, "缺少 importId");
+    const result = hub.publishImport(importId, body, user);
+    sendJson(res, 201, result);
+  });
   add("GET", /^\/api\/v1\/search$/, searchHandler);
   add("GET", /^\/api\/v1\/packages\/search$/, searchHandler);
   add("GET", /^\/api\/v1\/packages$/, (req, res, _m, _a, hub) => {
@@ -222,6 +340,8 @@ function buildRoutes(): Route[] {
         q: query.get("q") ?? undefined,
         tag: query.get("tag") ?? undefined,
         status: query.get("status") ?? undefined,
+        category: query.get("category") ?? undefined,
+        sort: query.get("sort") ?? undefined,
       }),
     });
   });
@@ -231,22 +351,40 @@ function buildRoutes(): Route[] {
     const filePath = match[3].split("/").map(decodeSegment).join("/");
     sendJson(res, 200, hub.getVersionFile(name, version, filePath));
   });
-  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/validate$/, (_req, res, match, actor, hub) => {
-    sendJson(res, 200, hub.validateVersion(decodeSegment(match[1]), decodeSegment(match[2]), actor));
+  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/validate$/, (_req, res, match, actor, hub, user) => {
+    const name = decodeSegment(match[1]);
+    hub.assertCanManagePackage(name, user);
+    sendJson(res, 200, hub.validateVersion(name, decodeSegment(match[2]), actor));
   });
-  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/publish$/, (_req, res, match, actor, hub) => {
-    sendJson(res, 200, { version: hub.publishVersion(decodeSegment(match[1]), decodeSegment(match[2]), actor) });
+  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/publish$/, (_req, res, match, actor, hub, user) => {
+    const name = decodeSegment(match[1]);
+    hub.assertCanManagePackage(name, user);
+    sendJson(res, 200, { version: hub.publishVersion(name, decodeSegment(match[2]), actor) });
   });
-  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/deprecate$/, (_req, res, match, actor, hub) => {
-    sendJson(res, 200, { version: hub.deprecateVersion(decodeSegment(match[1]), decodeSegment(match[2]), actor) });
+  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/deprecate$/, (_req, res, match, actor, hub, user) => {
+    const name = decodeSegment(match[1]);
+    hub.assertCanManagePackage(name, user);
+    sendJson(res, 200, { version: hub.deprecateVersion(name, decodeSegment(match[2]), actor) });
+  });
+  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/install$/, (_req, res, match, _a, hub, user) => {
+    sendJson(res, 200, hub.recordInstall(decodeSegment(match[1]), decodeSegment(match[2]), user));
+  });
+  add("PATCH", /^\/api\/v1\/packages\/([^/]+)\/meta$/, async (req, res, match, _a, hub, user) => {
+    const body = await readJson(req);
+    sendJson(res, 200, hub.updatePackageMetaForUser(decodeSegment(match[1]), body, user));
+  });
+  add("POST", /^\/api\/v1\/packages\/([^/]+)\/like$/, (_req, res, match, _a, hub, user) => {
+    sendJson(res, 200, hub.toggleLike(decodeSegment(match[1]), user));
   });
   add("GET", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/export$/, async (_req, res, match, actor, hub) => {
     sendZip(res, 200, await hub.exportVersionZip(decodeSegment(match[1]), decodeSegment(match[2]), actor));
   });
-  add("GET", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/fix-proposals$/, (_req, res, match, _a, hub) => {
+  add("GET", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/fix-proposals$/, (_req, res, match, _a, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, { proposals: hub.listFixProposals(decodeSegment(match[1]), decodeSegment(match[2])) });
   });
-  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/fix-proposals$/, async (req, res, match, actor, hub) => {
+  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/fix-proposals$/, async (req, res, match, actor, hub, user) => {
+    requireAdmin(hub, user);
     const body = await readJson(req);
     const proposal = await hub.createFixProposal(
       decodeSegment(match[1]),
@@ -259,47 +397,57 @@ function buildRoutes(): Route[] {
   add("GET", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)$/, (_req, res, match, _a, hub) => {
     sendJson(res, 200, hub.getVersionDetail(decodeSegment(match[1]), decodeSegment(match[2])));
   });
-  add("GET", /^\/api\/v1\/packages\/([^/]+)$/, (_req, res, match, _a, hub) => {
-    sendJson(res, 200, hub.getPackage(decodeSegment(match[1])));
+  add("GET", /^\/api\/v1\/packages\/([^/]+)$/, (_req, res, match, _a, hub, user) => {
+    sendJson(res, 200, hub.getPackage(decodeSegment(match[1]), user));
   });
-  add("POST", /^\/api\/v1\/exports$/, async (req, res, _m, actor, hub) => {
+  add("POST", /^\/api\/v1\/exports$/, async (req, res, _m, actor, hub, user) => {
+    requireAdmin(hub, user);
     const body = await readJson(req);
     sendZip(res, 200, await hub.exportPackagesZip(Array.isArray(body.items) ? body.items : [], actor));
   });
 
   // --------------------------------------------------------- connections
-  add("GET", /^\/api\/v1\/connections$/, (_req, res, _m, _a, hub) => {
+  add("GET", /^\/api\/v1\/connections$/, (_req, res, _m, _a, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, { connections: hub.listConnections() });
   });
-  add("POST", /^\/api\/v1\/connections$/, async (req, res, _m, actor, hub) => {
+  add("POST", /^\/api\/v1\/connections$/, async (req, res, _m, actor, hub, user) => {
+    requireAdmin(hub, user);
     const body = await readJson(req);
     sendJson(res, 201, hub.createConnection(body, actor));
   });
-  add("GET", /^\/api\/v1\/connections\/([^/]+)$/, (_req, res, match, _a, hub) => {
+  add("GET", /^\/api\/v1\/connections\/([^/]+)$/, (_req, res, match, _a, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, hub.getConnection(decodeSegment(match[1])));
   });
-  add("PATCH", /^\/api\/v1\/connections\/([^/]+)$/, async (req, res, match, actor, hub) => {
+  add("PATCH", /^\/api\/v1\/connections\/([^/]+)$/, async (req, res, match, actor, hub, user) => {
+    requireAdmin(hub, user);
     const body = await readJson(req);
     sendJson(res, 200, hub.updateConnection(decodeSegment(match[1]), body, actor));
   });
-  add("DELETE", /^\/api\/v1\/connections\/([^/]+)$/, (_req, res, match, actor, hub) => {
+  add("DELETE", /^\/api\/v1\/connections\/([^/]+)$/, (_req, res, match, actor, hub, user) => {
+    requireAdmin(hub, user);
     hub.deleteConnection(decodeSegment(match[1]), actor);
     sendJson(res, 200, { ok: true });
   });
-  add("POST", /^\/api\/v1\/connections\/([^/]+)\/test$/, async (_req, res, match, actor, hub) => {
+  add("POST", /^\/api\/v1\/connections\/([^/]+)\/test$/, async (_req, res, match, actor, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, await hub.testConnection(decodeSegment(match[1]), actor));
   });
 
   // ---------------------------------------------------------------- runs
-  add("GET", /^\/api\/v1\/runs$/, (_req, res, _m, _a, hub) => {
+  add("GET", /^\/api\/v1\/runs$/, (_req, res, _m, _a, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, { runs: hub.listRuns(100) });
   });
-  add("POST", /^\/api\/v1\/runs$/, async (req, res, _m, actor, hub) => {
+  add("POST", /^\/api\/v1\/runs$/, async (req, res, _m, actor, hub, user) => {
+    requireAdmin(hub, user);
     const body = await readJson(req);
     const run = hub.createRun(body, actor);
     sendJson(res, 202, { run, eventsUrl: `/api/v1/runs/${run.id}/events` });
   });
-  add("GET", /^\/api\/v1\/runs\/([^/]+)\/events$/, (req, res, match, _a, hub) => {
+  add("GET", /^\/api\/v1\/runs\/([^/]+)\/events$/, (req, res, match, _a, hub, user) => {
+    requireAdmin(hub, user);
     const runId = decodeSegment(match[1]);
     hub.getRun(runId);
     res.writeHead(200, {
@@ -362,28 +510,35 @@ function buildRoutes(): Route[] {
     res.on("close", cleanup);
     maybeClose();
   });
-  add("GET", /^\/api\/v1\/runs\/([^/]+)\/results$/, (_req, res, match, _a, hub) => {
+  add("GET", /^\/api\/v1\/runs\/([^/]+)\/results$/, (_req, res, match, _a, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, { results: hub.listTestResults(decodeSegment(match[1])) });
   });
-  add("GET", /^\/api\/v1\/runs\/([^/]+)$/, (_req, res, match, _a, hub) => {
+  add("GET", /^\/api\/v1\/runs\/([^/]+)$/, (_req, res, match, _a, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, { run: hub.getRun(decodeSegment(match[1])) });
   });
-  add("POST", /^\/api\/v1\/runs\/([^/]+)\/cancel$/, (_req, res, match, actor, hub) => {
+  add("POST", /^\/api\/v1\/runs\/([^/]+)\/cancel$/, (_req, res, match, actor, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, { run: hub.cancelRun(decodeSegment(match[1]), actor) });
   });
 
   // ---------------------------------------------------------- test suites
-  add("GET", /^\/api\/v1\/test-suites$/, (_req, res, _m, _a, hub) => {
+  add("GET", /^\/api\/v1\/test-suites$/, (_req, res, _m, _a, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, { testSuites: hub.listTestSuites() });
   });
-  add("POST", /^\/api\/v1\/test-suites$/, async (req, res, _m, actor, hub) => {
+  add("POST", /^\/api\/v1\/test-suites$/, async (req, res, _m, actor, hub, user) => {
+    requireAdmin(hub, user);
     const body = await readJson(req);
     sendJson(res, 201, hub.createTestSuite(body, actor));
   });
-  add("GET", /^\/api\/v1\/test-suites\/([^/]+)$/, (_req, res, match, _a, hub) => {
+  add("GET", /^\/api\/v1\/test-suites\/([^/]+)$/, (_req, res, match, _a, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, hub.getTestSuite(decodeSegment(match[1])));
   });
-  add("POST", /^\/api\/v1\/test-suites\/([^/]+)\/runs$/, async (req, res, match, actor, hub) => {
+  add("POST", /^\/api\/v1\/test-suites\/([^/]+)\/runs$/, async (req, res, match, actor, hub, user) => {
+    requireAdmin(hub, user);
     const body = await readJson(req);
     const run = hub.createRun(
       {
@@ -397,10 +552,12 @@ function buildRoutes(): Route[] {
   });
 
   // -------------------------------------------------------- fix proposals
-  add("GET", /^\/api\/v1\/fix-proposals\/([^/]+)$/, (_req, res, match, _a, hub) => {
+  add("GET", /^\/api\/v1\/fix-proposals\/([^/]+)$/, (_req, res, match, _a, hub, user) => {
+    requireAdmin(hub, user);
     sendJson(res, 200, hub.getFixProposal(decodeSegment(match[1])));
   });
-  add("POST", /^\/api\/v1\/fix-proposals\/([^/]+)\/apply$/, async (req, res, match, actor, hub) => {
+  add("POST", /^\/api\/v1\/fix-proposals\/([^/]+)\/apply$/, async (req, res, match, actor, hub, user) => {
+    requireAdmin(hub, user);
     const body = await readJson(req);
     sendJson(
       res,
@@ -414,7 +571,8 @@ function buildRoutes(): Route[] {
   });
 
   // --------------------------------------------------------------- audit
-  add("GET", /^\/api\/v1\/audit$/, (req, res, _m, _a, hub) => {
+  add("GET", /^\/api\/v1\/audit$/, (req, res, _m, _a, hub, user) => {
+    requireAdmin(hub, user);
     const query = new URL(req.url ?? "/", "http://localhost").searchParams;
     const limit = Math.min(500, Math.max(1, Number(query.get("limit") ?? 100) || 100));
     sendJson(res, 200, { events: hub.listAudit(limit) });
@@ -451,15 +609,18 @@ export async function startServer(options: HubServerOptions): Promise<RunningHub
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
       const pathname = url.pathname;
-      if (!pathname.startsWith("/api/")) {
-        if (pathname.startsWith("/api")) {
-          // /api/... without /v1 still goes through the routes below.
-        }
+      if (!pathname.startsWith("/api/") && (req.method === "GET" || req.method === "HEAD")) {
         if (sendStatic(req, res, pathname)) return;
       }
-      if (pathname !== "/health" && pathname.startsWith("/api/") && apiToken) {
-        const auth = req.headers.authorization ?? "";
-        if (auth !== `Bearer ${apiToken}`) {
+      const cookieSid = parseCookie(req.headers.cookie, SESSION_COOKIE);
+      const authHeader = req.headers.authorization ?? "";
+      const serviceAdmin = Boolean(apiToken) && authHeader === `Bearer ${apiToken}`;
+      const user: AuthUser | null = serviceAdmin
+        ? { id: -1, username: "service", email: null, role: "admin" }
+        : hub.authenticateSession(cookieSid);
+      const isAuthEndpoint = pathname.startsWith("/api/v1/auth/");
+      if (pathname !== "/health" && pathname.startsWith("/api/") && apiToken && !isAuthEndpoint) {
+        if (!serviceAdmin && !user) {
           sendJson(res, 401, { error: "unauthorized", code: "unauthorized" });
           return;
         }
@@ -469,8 +630,11 @@ export async function startServer(options: HubServerOptions): Promise<RunningHub
         if (route.method !== method) continue;
         const match = route.regex.exec(pathname);
         if (!match) continue;
-        await route.handler(req, res, match, actorFrom(req), hub);
+        await route.handler(req, res, match, user?.username ?? actorFrom(req), hub, user);
         return;
+      }
+      if (!pathname.startsWith("/api/") && (req.method === "GET" || req.method === "HEAD")) {
+        if (sendStatic(req, res, "/")) return;
       }
       if (pathname.startsWith("/api/")) {
         sendJson(res, 404, { error: "not found", code: "not_found" });

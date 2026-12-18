@@ -246,3 +246,48 @@ export async function GET(req: Request) {
   - Agents 管理页的 AgentHUB 搜索/导入 UI；
   - 真实 rocky 环境联调（AgentHUB 部署在 rocky 或经 SSH 反向隧道），用内置种子包走通“搜索 → 详情 → 导入 pi-web 模板库 → 套用到项目”；
   - 之后再做“用平台内 Agent 检查/修复/运行测试”的 UI 入口（AgentHUB 侧已有 connections/runs/fix API）。
+
+
+---
+
+## 7. 2026-12-18 更新：登录、发布与互动 API
+
+AgentHUB 已从“管理工具”升级为面向普通用户的 Agent 广场；除本文上面的搜索/导出接口外，新增：
+
+### 7.1 平台身份认证（浏览器会话）
+
+```http
+GET  /api/v1/auth/config   → { authDisabled, platformConfigured, platformPublicUrl?, registerMode?, oidc? }
+POST /api/v1/auth/login    { username, password } → { user, expiresAt } + Set-Cookie: agenthub_sid=...
+GET  /api/v1/auth/me       → { authenticated, user }
+POST /api/v1/auth/logout   → { ok: true }，清 cookie
+```
+
+- `POST /api/v1/auth/login` 由 AgentHUB 服务端代理 sandbox-platform `/api/v1/auth/login`，**不保存密码**；成功后创建本地会话（SQLite `sessions`）并下发 HttpOnly/SameSite=Lax cookie（默认 7 天，`AGENTHUB_COOKIE_SECURE=1` 可加 Secure）。登录失败有 IP/用户名限流（10 次/分钟）。
+- 服务端配置：`AGENTHUB_PLATFORM_URL`（默认 `http://127.0.0.1:3000`）、`AGENTHUB_PLATFORM_PUBLIC_URL`（登录页注册链接）。本地无平台时可 `AGENTHUB_AUTH_DISABLED=1` 以内置管理员浏览（生产禁止）。
+- pi-web 若要把 AgentHUB 的用户身份映射到平台用户，可直接复用同一平台账号体系；pi-web 的登录 cookie 与 AgentHUB 的 cookie 独立（同名平台账号，各自签发会话）。
+
+### 7.2 发布与个人中心 API（需要登录 cookie；管理员可管理全部）
+
+```http
+POST /api/v1/publish/preview?filename=x.zip   Content-Type: application/zip
+      → { import, validation, draft, suggestions:{category,icon}, existingPackage, canPublish }
+POST /api/v1/publish                          { importId, title?, description?, tags?, category?, icon?, version? }
+      → 201 { import, version, validation, package }
+PATCH /api/v1/packages/:name/meta             { title?, description?, tags?, category?, icon? }  (作者/管理员)
+GET  /api/v1/me/packages                      → 我发布的（管理员看到全部）
+GET  /api/v1/me/likes                         → 我收藏的
+POST /api/v1/packages/:name/like              → { liked, likes }
+POST /api/v1/packages/:name/versions/:version/install → { installs, downloadUrl, steps }
+GET  /api/v1/categories                       → 分类及数量
+```
+
+- 发布规则：校验通过才可发布（`published`）；`name` 发布后是身份，官方包（`owner_id=0`）及他人已占用的名称不可使用；作者可上传新 `version` 发布更新；`GET /packages/:name/versions/:version/export` 下载计数、`install` 计安装数。
+- 评分/搜索：`GET /api/v1/search?q=&category=&sort=recommended|new|downloads|likes&status=published&limit=`；返回 `icon/category/categoryName/ownerName/official/featured/downloads/installs/likes/tags/whenToUse/prompts/skills/score`。
+- 管理接口（导入/连接/运行/测试/修复/审计）需要平台 `admin` 角色或服务端 API Token。
+
+### 7.3 与 pi-web 的下一步对接
+
+1. pi-web 的 Agents 管理页调用 AgentHUB 搜索/详情接口，并用「导出 zip → pi-web 模板库导入」完成安装（或使用 AgentHUB 的 `install` 接口返回的步骤指引）。
+2. 如需“一键安装到 pi-web”，在 pi-web BFF 增加受管代理：验证登录/管理员 → 调 AgentHUB export → 走 pi-web 自身导入闸门；不要把 AgentHUB/平台凭据暴露给浏览器。
+3. 普通用户发布后，pi-web 也可通过 `GET /api/v1/search?status=published` 发现并推荐这些配置包。

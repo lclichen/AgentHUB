@@ -1,7 +1,7 @@
 # AgentHUB 路线图与状态
 
 > 更新：2026-12-17。完成后请更新本文件（勾选 + 日期 + 对应提交/测试），不要只改代码。
-> 2026-12-17 本次实施：Phase 0–3 MVP 已落地并通过 42 个测试 + `tsc --noEmit`；剩余项见各阶段 unchecked。
+> 2026-12-17 本次实施：Phase 0–3 MVP 已落地并通过 43 个测试 + `tsc --noEmit`；剩余项见各阶段 unchecked。
 
 ## 总览
 
@@ -94,6 +94,18 @@ Phase 3 尚未完成：
 - [ ] pi-web 侧真正实现 BFF 代理 + Agents 管理搜索/导入 UI（需用户确认后在 `pi-web-110` 实施）。
 - [ ] rocky 真实环境联调（AgentHUB 本地或 VM + SSH 反向隧道/部署）。
 
+## 2026-12-18：普通用户 Agent 广场与平台身份认证
+
+- [x] **平台账号登录**：`POST /api/v1/auth/login` 服务端代理 sandbox-platform `/api/v1/auth/login`，不保存密码；签发 `agenthub_sid` HttpOnly/SameSite=Lax cookie（7 天，`AGENTHUB_COOKIE_SECURE` 可加 Secure），SQLite `sessions` 表 + 登录限流；`GET /auth/config|me`、`POST /auth/logout`。`AGENTHUB_PLATFORM_URL` 默认 `http://127.0.0.1:3000`；本地免登录仅用 `AGENTHUB_AUTH_DISABLED=1`。
+- [x] **消费者化 UI 重做**（`public/index.html|styles.css|app.js`）：首页 Hero + 搜索 + 官方精选/分类/最新上架；专家包列表（分类、搜索、排序）；详情页（README Markdown 安全渲染、技能/推荐提示、文件懒加载预览、版本历史、下载/安装/喜欢/分享、作者编辑/新版本入口）；发布页（上传/拖拽 zip → 校验报告 → 元数据表单 → 发布）；登录页；个人中心（我的发布/收藏/统计）；管理员“管理台”保留导入/连接/运行/审计。
+- [x] **普通用户发布与分享**：`POST /api/v1/publish/preview` 暂存+校验（要求登录）；`POST /api/v1/publish` 修改标题/简介/标签/分类/图标/版本后发布（校验通过直接 published）；包名占用与官方保留（`owner_id=0`）保护；作者可 `PATCH /packages/:name/meta` 更新展示信息、上传新版本；`GET /me/packages`、`GET /me/likes`。
+- [x] **互动与统计**：`POST /packages/:name/like`（登录，收藏/取消，`package_likes`）；`POST /packages/:name/versions/:version/install`（登录，返回安装步骤并计安装数）；下载 zip 计下载数；分类 `/api/v1/categories`；搜索/列表返回 icon/category/owner/official/featured/downloads/installs/likes/tags/whenToUse/prompts/skills。
+- [x] **种子展示元数据**：`seeds/catalog.json` 指定分类/图标/精选；启动 `seedBuiltins` 同步到 `package_meta`（不覆盖用户包）。
+- [x] **测试**：`test/auth-publish.test.ts` 用模拟平台服务覆盖登录/错误密码/权限、发布/新版本/名称保护、喜欢/收藏、安装/下载统计、meta 更新、管理员访问、登出；共 43 测试通过。
+- [x] 真实平台登录已在本机用 rocky 平台账号验证成功（通过 SSH 隧道连接 `<platform>/api/v1/auth/*`），AgentHUB 首页/详情页/登录页已在浏览器中走查。
+- [ ] 真实平台上的普通用户注册流程页面跳转（当前仅展示链接到平台首页）；平台侧“退出同时吊销平台 token”未做（只清本地会话）。
+- [ ] pi-web 侧内置 AgentHUB 搜索/发布入口（仍需在 pi-web 实施 BFF/UI）。
+
 ## Phase 4 — 远期（未开始）
 
 - [ ] 多 WebUI 实例同步/镜像与离线快照（只同步已发布版本/元数据，不解密 `.apkg`）。
@@ -104,7 +116,7 @@ Phase 3 尚未完成：
 ## 本次验证记录（2026-12-17）
 
 - `npm run typecheck`：通过。
-- `npm test`：42 个测试全过（Phase 0 原有测试 + Phase 1 导入/校验 + Phase 2/3 连接器/服务/HTTP/断言/CLI zip）。
+- `npm test`：43 个测试全过（Phase 0 原有测试 + Phase 1 导入/校验 + Phase 2/3 连接器/服务/HTTP/断言/CLI zip）。
 - 模拟 pi-web HTTP 服务覆盖了 `PiWebConnector` 的 token 交换、SSE、prompt、tool、UI 策略、错误与 cancel。
 - **没有**连接真实 pi-web 实例或真实平台 API Key；没有修改 `pi-web-110`/`pi-web-0851`/`apkg-publisher`/`sandbox-platform` 等兄弟仓库。
 - git：`main` = Phase 0 基线 `eb30d68`；`dev` 分支包含本次 Phase 1–3 实施提交。
