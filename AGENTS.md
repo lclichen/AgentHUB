@@ -71,7 +71,7 @@ npm run cli -- serve [--port 8791] [--data ./data] [--host 127.0.0.1]
 - `src/server/app.ts`：Node http 路由 + SSE + `public/` 静态文件；`startServer()` 返回 `{url, hub, close}` 并默认 `seedBuiltins()`（`seedBuiltins: false` 可关闭）。
 - `seeds/`：内置种子配置包源目录（直接被 `seedBuiltins` 读取）；来源/许可见 `seeds/SOURCES.md`；新增种子只需放一个规范 bundle 目录并确保确定性校验通过。
 - WebUI 对接：`docs/05-webui-integration.md`（搜索 API、Agent 平台身份认证、BFF 代理示例、导入步骤、网络拓扑）。
-- 身份认证：`src/auth/platform-auth.ts`；会话在 `sessions` 表；本地开发免登录用 `AGENTHUB_AUTH_DISABLED=1`（内置管理员 id=-1，**不是**官方 owner 0）。
+- 身份认证：`src/auth/platform-auth.ts`；`/api/v1/auth/login`（账号密码）与 `/api/v1/auth/exchange`（平台 API Key→会话，供 WebUI BFF）；会话在 `sessions` 表；本地开发免登录用 `AGENTHUB_AUTH_DISABLED=1`（内置管理员 id=-1，**不是**官方 owner 0）。
 - 展示元数据：`package_meta`（owner/category/icon/downloads/installs/likes/featured/title/description/tags overrides）与 `package_likes`；`seeds/catalog.json` 定义种子包的展示属性。
 - 用户发布：`POST /api/v1/publish/preview`（zip raw，暂存）→ `POST /api/v1/publish`（校验通过即 published；名称不可占用官方 `owner_id=0` 或他人包）；旧管理写接口需管理员。
 

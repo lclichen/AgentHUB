@@ -55,6 +55,17 @@ async function startMockPlatform(): Promise<{ url: string; close: () => Promise<
       });
       return;
     }
+    if (req.url === "/api/v1/auth/me" && req.method === "GET") {
+      const key = req.headers["x-api-key"];
+      const owner =
+        key === "sk_alice" ? "alice" : key === "sk_bob" ? "bob" : key === "sk_admin" ? "admin" : null;
+      if (!owner) {
+        json(401, { message: "invalid api key" });
+        return;
+      }
+      json(200, { user: USERS[owner].user });
+      return;
+    }
     if (req.url === "/api/v1/auth/logout" && req.method === "POST") {
       res.writeHead(204);
       res.end();
@@ -157,6 +168,24 @@ test("platform login, publishing, ownership, likes, installs, and downloads work
   assert.equal(aliceMe.body.user.username, "alice");
   assert.equal(aliceMe.body.user.role, "user");
 
+  // Platform API-key exchange (BFF/SSO bridge): verify the key via platform /auth/me and issue a session.
+  const badExchange = await jsonRequest(`${base}/api/v1/auth/exchange`, {
+    method: "POST",
+    headers: { "X-Platform-API-Key": "sk_wrong" },
+  });
+  assert.equal(badExchange.status, 401);
+  const bobExchange = await jsonRequest(`${base}/api/v1/auth/exchange`, {
+    method: "POST",
+    headers: { "X-Platform-API-Key": "sk_bob" },
+  });
+  assert.equal(bobExchange.status, 200, JSON.stringify(bobExchange.body));
+  assert.equal(bobExchange.body.user.username, "bob");
+  assert.equal(bobExchange.body.user.role, "user");
+  const bobExchangeCookie = cookieOf(bobExchange.response);
+  const bobExchangeMe = await jsonRequest(`${base}/api/v1/auth/me`, { headers: { Cookie: bobExchangeCookie } });
+  assert.equal(bobExchangeMe.body.authenticated, true);
+  assert.equal(bobExchangeMe.body.user.username, "bob");
+
   const forbiddenAdmin = await jsonRequest(`${base}/api/v1/imports`, { headers: { Cookie: aliceCookie } });
   assert.equal(forbiddenAdmin.status, 403);
 
@@ -180,6 +209,7 @@ test("platform login, publishing, ownership, likes, installs, and downloads work
   assert.equal(preview.status, 201, JSON.stringify(preview.body));
   assert.equal(preview.body.validation.ok, true);
   assert.equal(preview.body.draft.name, "alice-demo");
+  assert.equal(preview.body.canPublish, true);
   const importId = preview.body.import.id;
 
   const published = await jsonRequest(`${base}/api/v1/publish`, {

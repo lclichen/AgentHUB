@@ -316,31 +316,43 @@ export class HubService {
     return value;
   }
 
-  async loginWithPlatform(username: string, password: string): Promise<{ user: AuthUser; sid: string; expiresAt: string }> {
-    if (this.authDisabled) throw new ServiceError(400, "当前为本地开发模式，无需登录", { code: "auth_disabled" });
-    const name = username.trim();
-    if (!name || !password) throw new ServiceError(400, "用户名和密码不能为空");
-    const result = await this.platformAuth.login(name, password);
+  private issuePlatformSession(user: AuthUser, detail: Record<string, unknown>): { user: AuthUser; sid: string; expiresAt: string } {
     this.store.pruneSessions();
     const sid = randomBytes(32).toString("base64url");
     const now = Date.now();
     const expiresAt = new Date(now + this.sessionTtlMs).toISOString();
     this.store.createSession({
       sidHash: this.hashSessionId(sid),
-      userId: result.user.id,
-      username: result.user.username,
-      role: result.user.role,
-      email: result.user.email,
+      userId: user.id,
+      username: user.username,
+      role: user.role,
+      email: user.email,
       expiresAt,
     });
     this.store.recordAudit({
-      actor: result.user.username,
+      actor: user.username,
       action: "auth.login.succeeded",
       targetType: "user",
-      targetId: String(result.user.id),
-      detail: { platform: true },
+      targetId: String(user.id),
+      detail: { platform: true, ...detail },
     });
-    return { user: result.user, sid, expiresAt };
+    return { user, sid, expiresAt };
+  }
+
+  async loginWithPlatform(username: string, password: string): Promise<{ user: AuthUser; sid: string; expiresAt: string }> {
+    if (this.authDisabled) throw new ServiceError(400, "当前为本地开发模式，无需登录", { code: "auth_disabled" });
+    const name = username.trim();
+    if (!name || !password) throw new ServiceError(400, "用户名和密码不能为空");
+    const result = await this.platformAuth.login(name, password);
+    return this.issuePlatformSession(result.user, { via: "password" });
+  }
+
+  /** BFF / SSO bridge: exchange a verified Agent platform API key for an AgentHUB session. */
+  async exchangePlatformApiKey(apiKey: string): Promise<{ user: AuthUser; sid: string; expiresAt: string }> {
+    if (this.authDisabled) throw new ServiceError(400, "当前为本地开发模式，无需登录", { code: "auth_disabled" });
+    if (typeof apiKey !== "string" || !apiKey.trim()) throw new ServiceError(400, "缺少平台 API Key");
+    const user = await this.platformAuth.resolveApiKey(apiKey.trim());
+    return this.issuePlatformSession(user, { via: "platform_api_key" });
   }
 
   logoutSession(sid: string | null | undefined, user?: AuthUser | null): void {
@@ -548,8 +560,13 @@ export class HubService {
       skills,
     });
     const existingMeta = this.store.getPackageMeta(pkg.name);
+    const existingPackageRow = this.store.getPackage(pkg.name);
     const existingVersion = this.store.getVersion(pkg.name, pkg.version);
-    const canOverwrite = !existingMeta || existingMeta.ownerId === 0 ? user.role === "admin" : existingMeta.ownerId === user.id || user.role === "admin";
+    const canOverwrite = !existingMeta
+      ? !existingPackageRow || user.role === "admin"
+      : existingMeta.ownerId === 0
+        ? user.role === "admin"
+        : existingMeta.ownerId === user.id || user.role === "admin";
     return {
       import: staged.import,
       validation: staged.validation,

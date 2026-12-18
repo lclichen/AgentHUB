@@ -96,8 +96,8 @@ Phase 3 尚未完成：
 
 ## 2026-12-18：普通用户 Agent 广场与平台身份认证
 
-- [x] **平台账号登录**：`POST /api/v1/auth/login` 服务端代理 sandbox-platform `/api/v1/auth/login`，不保存密码；签发 `agenthub_sid` HttpOnly/SameSite=Lax cookie（7 天，`AGENTHUB_COOKIE_SECURE` 可加 Secure），SQLite `sessions` 表 + 登录限流；`GET /auth/config|me`、`POST /auth/logout`。`AGENTHUB_PLATFORM_URL` 默认 `http://127.0.0.1:3000`；本地免登录仅用 `AGENTHUB_AUTH_DISABLED=1`。
-- [x] **消费者化 UI 重做**（`public/index.html|styles.css|app.js`）：首页 Hero + 搜索 + 官方精选/分类/最新上架；专家包列表（分类、搜索、排序）；详情页（README Markdown 安全渲染、技能/推荐提示、文件懒加载预览、版本历史、下载/安装/喜欢/分享、作者编辑/新版本入口）；发布页（上传/拖拽 zip → 校验报告 → 元数据表单 → 发布）；登录页；个人中心（我的发布/收藏/统计）；管理员“管理台”保留导入/连接/运行/审计。
+- [x] **平台账号登录**：`POST /api/v1/auth/login` 服务端代理 sandbox-platform `/api/v1/auth/login`，不保存密码；另提供 `POST /api/v1/auth/exchange`（`X-Platform-API-Key`/`Bearer sk_`/body `apiKey` 经平台 `/api/v1/auth/me` 校验后换 `agenthub_sid` 会话，供 WebUI BFF 免密接入）；签发 `agenthub_sid` HttpOnly/SameSite=Lax cookie（7 天，`AGENTHUB_COOKIE_SECURE` 可加 Secure），SQLite `sessions` 表 + 登录限流；`GET /auth/config|me`、`POST /auth/logout`。`AGENTHUB_PLATFORM_URL` 默认 `http://127.0.0.1:3000`；本地免登录仅用 `AGENTHUB_AUTH_DISABLED=1`。
+- [x] **消费者化 UI 重做**（`public/index.html|styles.css|app.js`）：首页 Hero + 搜索 + 官方精选/分类/最新上架；Agents包列表（分类、搜索、排序）；详情页（README Markdown 安全渲染、技能/推荐提示、文件懒加载预览、版本历史、下载/安装/喜欢/分享、作者编辑/新版本入口）；发布页（上传/拖拽 zip → 校验报告 → 元数据表单 → 发布）；登录页；个人中心（我的发布/收藏/统计）；管理员“管理台”保留导入/连接/运行/审计。
 - [x] **普通用户发布与分享**：`POST /api/v1/publish/preview` 暂存+校验（要求登录）；`POST /api/v1/publish` 修改标题/简介/标签/分类/图标/版本后发布（校验通过直接 published）；包名占用与官方保留（`owner_id=0`）保护；作者可 `PATCH /packages/:name/meta` 更新展示信息、上传新版本；`GET /me/packages`、`GET /me/likes`。
 - [x] **互动与统计**：`POST /packages/:name/like`（登录，收藏/取消，`package_likes`）；`POST /packages/:name/versions/:version/install`（登录，返回安装步骤并计安装数）；下载 zip 计下载数；分类 `/api/v1/categories`；搜索/列表返回 icon/category/owner/official/featured/downloads/installs/likes/tags/whenToUse/prompts/skills。
 - [x] **种子展示元数据**：`seeds/catalog.json` 指定分类/图标/精选；启动 `seedBuiltins` 同步到 `package_meta`（不覆盖用户包）。

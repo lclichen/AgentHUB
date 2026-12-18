@@ -421,7 +421,7 @@ async function renderHome() {
 
     <section class="section">
       <div class="section-head">
-        <div><h2>专家包 · 精选推荐</h2><p>一个专家包，完成一类工作。由官方精选并持续维护。</p></div>
+        <div><h2>Agents包 · 精选推荐</h2><p>一个Agents包，完成一类工作。由官方精选并持续维护。</p></div>
         <a class="section-link" href="#/packages">查看全部 →</a>
       </div>
       <div class="grid feature-grid">${renderCardGrid(spotlight, "还没有精选 Agent")}</div>
@@ -505,7 +505,7 @@ async function loadPackages(params) {
     <div class="page-wrap">
       <div class="page-head">
         <div>
-          <h1>${q ? `“${esc(q)}” 的搜索结果` : "全部 Agent 专家包"}</h1>
+          <h1>${q ? `“${esc(q)}” 的搜索结果` : "全部 Agents包"}</h1>
           <p>共 ${payload.total ?? items.length} 个配置包 · 点击卡片查看详情、下载与安装</p>
         </div>
         <a class="btn btn-primary" href="#/publish">+ 发布 Agent</a>

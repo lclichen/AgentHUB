@@ -123,6 +123,35 @@ export class PlatformAuthClient {
     };
   }
 
+  /** Validate a long-lived platform API key (`sk_...`) via `/api/v1/auth/me`. */
+  async resolveApiKey(apiKey: string): Promise<AuthUser> {
+    const key = apiKey.trim();
+    if (!key) throw new ServiceError(400, "缺少平台 API Key");
+    const { status, body } = await this.request("/api/v1/auth/me", {
+      method: "GET",
+      headers: { "X-API-Key": key },
+    });
+    if (status === 401 || status === 403) {
+      throw new ServiceError(401, "Agent 平台 API Key 无效或账号已停用", { code: "bad_credentials" });
+    }
+    if (status >= 400) {
+      throw new ServiceError(502, `Agent 平台 API Key 校验失败（HTTP ${status}）`, { code: "platform_error" });
+    }
+    const record = isRecord(body) && isRecord(body.user) ? body.user : isRecord(body) ? body : null;
+    if (!record || typeof record.id !== "number" || typeof record.username !== "string") {
+      throw new ServiceError(502, "Agent 平台返回了无法识别的用户信息", { code: "platform_invalid" });
+    }
+    if (typeof record.status === "string" && record.status !== "active") {
+      throw new ServiceError(403, "该账号当前不可用，请联系平台管理员", { code: "account_inactive" });
+    }
+    return {
+      id: record.id,
+      username: record.username,
+      email: typeof record.email === "string" ? record.email : null,
+      role: record.role === "admin" ? "admin" : "user",
+    };
+  }
+
   async logout(refreshToken: string | undefined): Promise<void> {
     if (!refreshToken) return;
     try {

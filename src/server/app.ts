@@ -230,6 +230,21 @@ function buildRoutes(): Route[] {
     res.setHeader("Set-Cookie", sessionCookieHeader(result.sid));
     sendJson(res, 200, { user: result.user, expiresAt: result.expiresAt });
   });
+  add("POST", /^\/api\/v1\/auth\/exchange$/, async (req, res, _m, _a, hub) => {
+    let key = typeof req.headers["x-platform-api-key"] === "string" ? req.headers["x-platform-api-key"].trim() : "";
+    if (!key) {
+      const auth = req.headers.authorization ?? "";
+      if (auth.startsWith("Bearer sk_")) key = auth.slice(7).trim();
+    }
+    if (!key) {
+      const body: Record<string, unknown> = await readJson(req).catch(() => ({}));
+      if (typeof body.apiKey === "string") key = body.apiKey.trim();
+    }
+    if (!key) throw new ServiceError(400, "缺少平台 API Key");
+    const result = await hub.exchangePlatformApiKey(key);
+    res.setHeader("Set-Cookie", sessionCookieHeader(result.sid));
+    sendJson(res, 200, { user: result.user, expiresAt: result.expiresAt });
+  });
   add("GET", /^\/api\/v1\/auth\/me$/, (_req, res, _m, _a, _h, user) => {
     sendJson(res, 200, { authenticated: Boolean(user), user: user ?? null });
   });

@@ -40,7 +40,7 @@ AgentHUB 自身承担：
 - **Web 工作台**（`public/`：原生 HTML/CSS/JS，无构建步骤）
   - 配置包目录/详情/文件预览/校验/发布/导出/修复建议
   - 导入上传与预览、连接管理、运行与测试套件、事件日志、审计
-- **普通用户广场与平台身份认证**：`POST /api/v1/auth/login` 服务端代理 Agent 平台（sandbox-platform）登录，签发 HttpOnly 会话 cookie；首页/专家包分类/搜索/详情、README 渲染、文件预览、下载统计、一键安装指引、喜欢/收藏；登录用户上传 zip 预览校验后发布、更新版本、编辑展示信息（名称占用与官方保留校验）；管理台保留连接/运行/测试/审计。
+- **普通用户广场与平台身份认证**：`POST /api/v1/auth/login` 服务端代理 Agent 平台（sandbox-platform）登录，`POST /api/v1/auth/exchange` 支持用平台 API Key（`sk_...`）直接换 AgentHUB 会话（供 WebUI BFF 免密接入），签发 HttpOnly 会话 cookie；首页/Agents包分类/搜索/详情、README 渲染、文件预览、下载统计、一键安装指引、喜欢/收藏；登录用户上传 zip 预览校验后发布、更新版本、编辑展示信息（名称占用与官方保留校验）；管理台保留连接/运行/测试/审计。
 - **内置种子配置包与搜索**：启动时自动从 `seeds/` 导入 7 个内置 Agent 配置包（PPT/Excel/Word/PDF 来自 ZCode 官方技能，另有 skill-creator、web-ui-tester、bundle-reviewer）；`GET /api/v1/search?q=...` 支持中英文排序检索（同时别名 `/api/v1/packages/search`），工作台带快捷搜索。
 - 43 个测试 + `tsc --noEmit` 通过；`main` 为 Phase 0 基线提交，`dev` 为当前开发分支。
 
