@@ -3,10 +3,17 @@ import { ServiceError } from "../errors.ts";
 export type AuthRole = "admin" | "user";
 
 export interface AuthUser {
+  /** Canonical AgentHUB account id once resolved through HubService (raw platform id from PlatformAuthClient). */
   id: number;
   username: string;
   email: string | null;
   role: AuthRole;
+  /** Identity provider this account authenticated through (absent for legacy/internal actors). */
+  providerId?: string | null;
+  /** User id inside that provider. */
+  providerUserId?: string | null;
+  /** Raw role reported by the provider (may differ from the effective AgentHUB role). */
+  providerRole?: AuthRole | null;
 }
 
 export interface PlatformLoginResult {

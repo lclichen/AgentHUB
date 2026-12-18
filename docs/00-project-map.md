@@ -6,9 +6,9 @@
 
 ## 1. 一句话关系
 
-- **AgentHUB**：管理 Agent 配置包、把外部格式导入成内部格式、连接 Agent WebUI 做检查/修复/运行测试的**控制面**。
+- **AgentHUB**：面向用户的 Agents 包广场 + HTTP MCP 发布服务（`POST /mcp`、`share_file` 拉取、`plain`/`apkg` 两类包、多身份平台），同时管理外部格式导入、连接 Agent WebUI 做检查/修复/运行测试的**控制面**。
 - **pi-web**：Agent 运行时 + WebUI + 配置包消费方；AgentHUB 产出的包最终由 pi-web 的模板库/项目槽位加载，AgentHUB 调用的 Agent 也主要运行在 pi-web 上。
-- **apkg-publisher**：把明文配置包加密/硬化/封装的发布工具；AgentHUB 不重写其密码学，必要时作为子进程调用。
+- **apkg-publisher**：把明文配置包加密/硬化/封装的发布工具；AgentHUB 不重写其密码学，服务端只以固定参数调用完整版二进制 `pack`（需要 `AGENTHUB_APKG_BIN` + 公钥 `AGENTHUB_APKG_RECIPIENT`），不调用 `seal/open/identity`、绝不读私钥；直接上传的 `.apkg` 只读明文 header。
 - **sandbox-platform**：平台账号/API Key/容器/工作区服务；为 pi-web 登录与 API Key 提供身份，也可为 AgentHUB 的测试运行提供隔离容器。
 
 ```text

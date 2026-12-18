@@ -1,11 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import JSZip from "jszip";
 import { ServiceError } from "../errors.ts";
-import { ArtifactStore, draftDigest } from "../storage/artifacts.ts";
+import { ArtifactStore, draftDigest, draftToZip } from "../storage/artifacts.ts";
+import { ApkgArtifactStore } from "../storage/apkg-artifacts.ts";
 import {
   HubStore,
   type AuditRow,
@@ -13,6 +14,7 @@ import {
   type FixProposalRow,
   type ImportRow,
   type PackageRow,
+  type PackageType,
   type RunEventRow,
   type RunRow,
   type TestResultRow,
@@ -40,6 +42,25 @@ import { normalizeBundlePath } from "../importer/paths.ts";
 import { normalizeBundleName, normalizeTags } from "../importer/normalize.ts";
 import { AGENT_CATEGORIES, categoryById, defaultIconForCategory, inferCategory, isKnownCategory } from "../categories.ts";
 import { PlatformAuthClient, type AuthUser } from "../auth/platform-auth.ts";
+import {
+  findAuthProvider,
+  requireAuthProvider,
+  resolveAuthProviders,
+  type AuthProvider,
+  type AuthProviderConfig,
+} from "../auth/providers.ts";
+import { resolveShareOrigins } from "../mcp/share-fetch.ts";
+import {
+  BinaryApkgBackend,
+  apkgOptionsToJson,
+  isApkgBytes,
+  normalizeApkgOptions,
+  readApkgHeader,
+  sha256Hex,
+  type ApkgBackend,
+  type ApkgHeader,
+  type NormalizedApkgOptions,
+} from "../apkg/apkg.ts";
 import { loadBundleFromDirectory, validateBundleDraft, type BundleValidationReport } from "../validators/bundle.ts";
 import { parseTestSpec, type TestSpec } from "../test-spec.ts";
 import { runTestSuite, type TestCaseResult, type TestSuiteResult } from "../tests/runner.ts";
@@ -61,6 +82,17 @@ export interface HubServiceOptions {
   /** Local development escape hatch: treat every request as the local admin (defaults to AGENTHUB_AUTH_DISABLED). */
   authDisabled?: boolean;
   sessionTtlMs?: number;
+  /** Explicit multi-platform identity providers (defaults to env or legacy single platform). */
+  authProviders?: AuthProviderConfig[];
+  /** Allowed WebUI origins for share_file URLs (defaults to AGENTHUB_SHARE_ORIGINS). */
+  shareOrigins?: string[];
+  /** Override the apkg-publisher backend (tests / custom deployments). */
+  apkgBackend?: ApkgBackend;
+  apkgBinPath?: string;
+  apkgRecipientPath?: string;
+  apkgCustomer?: string;
+  apkgToolPath?: string;
+  apkgTimeoutMs?: number;
 }
 
 export interface ConnectionInput {
@@ -232,19 +264,28 @@ export class HubService {
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly runCompletions = new Map<string, Promise<void>>();
   private readonly builtinSeedsDir: string;
-  private readonly platformAuth: PlatformAuthClient;
-  private readonly platformPublicUrl: string;
+  readonly authProviders: AuthProvider[];
+  private readonly authClients = new Map<string, PlatformAuthClient>();
   private readonly authDisabled: boolean;
   private readonly sessionTtlMs: number;
   private authConfigCache: { at: number; value: Record<string, unknown> } | null = null;
+  private readonly platformApiKeyCache = new Map<string, { at: number; user: AuthUser }>();
+  readonly apkgArtifacts: ApkgArtifactStore;
+  readonly shareOrigins: string[];
+  private readonly apkg: ApkgBackend;
 
   constructor(options: HubServiceOptions) {
     this.dataDir = options.dataDir;
     this.fakeAllowed = Boolean(options.allowFakeConnector);
     this.builtinSeedsDir = options.builtinSeedsDir ?? fileURLToPath(new URL("../../seeds/", import.meta.url));
-    const platformUrl = options.platformUrl ?? process.env.AGENTHUB_PLATFORM_URL ?? "http://127.0.0.1:3000";
-    this.platformAuth = new PlatformAuthClient(platformUrl);
-    this.platformPublicUrl = (options.platformPublicUrl ?? process.env.AGENTHUB_PLATFORM_PUBLIC_URL ?? "").replace(/\/+$/, "");
+    this.authProviders = resolveAuthProviders({
+      authProviders: options.authProviders,
+      platformUrl: options.platformUrl,
+      platformPublicUrl: options.platformPublicUrl,
+    });
+    for (const provider of this.authProviders) {
+      this.authClients.set(provider.id, new PlatformAuthClient(provider.platformUrl));
+    }
     this.authDisabled =
       options.authDisabled ??
       ["1", "true", "yes", "on"].includes((process.env.AGENTHUB_AUTH_DISABLED ?? "").toLowerCase());
@@ -254,6 +295,18 @@ export class HubService {
     mkdirSync(this.stagingRoot, { recursive: true });
     this.store = new HubStore(join(this.dataDir, "agenthub.db"));
     this.artifacts = new ArtifactStore(this.dataDir);
+    this.apkgArtifacts = new ApkgArtifactStore(this.dataDir);
+    this.shareOrigins = resolveShareOrigins(options.shareOrigins);
+    this.apkg =
+      options.apkgBackend ??
+      new BinaryApkgBackend({
+        dataDir: this.dataDir,
+        binPath: options.apkgBinPath,
+        recipientPath: options.apkgRecipientPath,
+        customer: options.apkgCustomer,
+        apkgToolPath: options.apkgToolPath,
+        timeoutMs: options.apkgTimeoutMs,
+      });
     const masterKey = options.masterKey ?? process.env.AGENTHUB_MASTER_KEY ?? "";
     this.vault = masterKey ? new SecretVault(masterKey) : null;
     this.allowedImportRoots = (options.allowedImportRoots ?? []).map((root) => {
@@ -284,11 +337,31 @@ export class HubService {
     return createHash("sha256").update(sid).digest("hex");
   }
 
-  private localAdminUser(): AuthUser {
-    return { id: -1, username: "local", email: null, role: "admin" };
+  localAdminUser(): AuthUser {
+    return {
+      id: -1,
+      username: "local",
+      email: null,
+      role: "admin",
+      providerId: "local",
+      providerUserId: "local",
+      providerRole: "admin",
+    };
   }
 
-  /** Resolve our own session cookie to a user (identity is verified by the Agent platform at login). */
+  serviceAdminUser(): AuthUser {
+    return {
+      id: -1,
+      username: "service",
+      email: null,
+      role: "admin",
+      providerId: "service",
+      providerUserId: "service",
+      providerRole: "admin",
+    };
+  }
+
+  /** Resolve our own session cookie to a user (identity is verified by the identity platform at login). */
   authenticateSession(sid: string | null | undefined): AuthUser | null {
     if (this.authDisabled) return this.localAdminUser();
     if (!sid) return null;
@@ -299,24 +372,83 @@ export class HubService {
       username: row.username,
       email: row.email,
       role: row.role === "admin" ? "admin" : "user",
+      providerId: row.providerId ?? "default",
+      providerUserId: row.externalUserId,
+      providerRole: row.providerRole === "admin" ? "admin" : row.providerRole === "user" ? "user" : null,
     };
   }
 
   async getAuthConfig(): Promise<Record<string, unknown>> {
     if (this.authConfigCache && Date.now() - this.authConfigCache.at < 30_000) return this.authConfigCache.value;
-    const platform = this.authDisabled ? { configured: false } : await this.platformAuth.getConfig();
+    const providers = this.authDisabled
+      ? []
+      : await Promise.all(
+          this.authProviders.map(async (provider) => {
+            const client = this.authClients.get(provider.id)!;
+            const config = await client.getConfig();
+            return {
+              id: provider.id,
+              label: provider.label,
+              ...(provider.publicUrl ? { publicUrl: provider.publicUrl } : {}),
+              configured: Boolean(config.configured),
+              ...(config.registerMode ? { registerMode: config.registerMode } : {}),
+              ...(config.oidc !== undefined ? { oidc: config.oidc } : {}),
+            };
+          }),
+        );
+    const primary = providers[0];
     const value: Record<string, unknown> = {
       authDisabled: this.authDisabled,
-      platformConfigured: Boolean(platform.configured),
-      ...(this.platformPublicUrl ? { platformPublicUrl: this.platformPublicUrl } : {}),
-      ...(platform.registerMode ? { registerMode: platform.registerMode } : {}),
-      ...(platform.oidc !== undefined ? { oidc: platform.oidc } : {}),
+      platformConfigured: this.authDisabled ? false : Boolean(primary?.configured),
+      ...(primary?.publicUrl ? { platformPublicUrl: primary.publicUrl } : {}),
+      ...(primary?.registerMode ? { registerMode: primary.registerMode } : {}),
+      ...(primary?.oidc !== undefined ? { oidc: primary.oidc } : {}),
+      providers,
+      ...(providers.length > 0 ? { defaultProviderId: providers[0].id } : {}),
     };
     this.authConfigCache = { at: Date.now(), value };
     return value;
   }
 
-  private issuePlatformSession(user: AuthUser, detail: Record<string, unknown>): { user: AuthUser; sid: string; expiresAt: string } {
+  /** Resolve a provider for login/exchange, including the single-provider shorthand. */
+  resolveAuthProvider(providerId?: string | null): AuthProvider {
+    if (this.authDisabled) throw new ServiceError(400, "当前为本地开发模式，无需登录", { code: "auth_disabled" });
+    return requireAuthProvider(this.authProviders, providerId);
+  }
+
+  private authClientFor(provider: AuthProvider): PlatformAuthClient {
+    const client = this.authClients.get(provider.id);
+    if (!client) throw new ServiceError(400, `未知的身份平台：${provider.id}`, { code: "unknown_provider" });
+    return client;
+  }
+
+  /** Map a verified provider user onto a canonical account and effective AgentHUB role. */
+  private userFromProvider(provider: AuthProvider, platformUser: AuthUser): AuthUser {
+    const providerRole: "admin" | "user" = platformUser.role === "admin" ? "admin" : "user";
+    const resolved = this.store.resolveExternalIdentity({
+      providerId: provider.id,
+      externalUserId: String(platformUser.id),
+      username: platformUser.username,
+      email: platformUser.email,
+      providerRole,
+    });
+    const effectiveRole: "admin" | "user" = providerRole === "admin" && provider.trustedAdmins ? "admin" : "user";
+    return {
+      id: resolved.accountId,
+      username: platformUser.username,
+      email: platformUser.email,
+      role: effectiveRole,
+      providerId: provider.id,
+      providerUserId: String(platformUser.id),
+      providerRole,
+    };
+  }
+
+  private issuePlatformSession(
+    provider: AuthProvider,
+    user: AuthUser,
+    detail: Record<string, unknown>,
+  ): { user: AuthUser; sid: string; expiresAt: string } {
     this.store.pruneSessions();
     const sid = randomBytes(32).toString("base64url");
     const now = Date.now();
@@ -327,6 +459,9 @@ export class HubService {
       username: user.username,
       role: user.role,
       email: user.email,
+      providerId: user.providerId ?? provider.id,
+      externalUserId: user.providerUserId ?? null,
+      providerRole: user.providerRole ?? null,
       expiresAt,
     });
     this.store.recordAudit({
@@ -334,31 +469,240 @@ export class HubService {
       action: "auth.login.succeeded",
       targetType: "user",
       targetId: String(user.id),
-      detail: { platform: true, ...detail },
+      detail: { platform: true, provider: provider.id, providerUserId: user.providerUserId ?? null, ...detail },
     });
     return { user, sid, expiresAt };
   }
 
-  async loginWithPlatform(username: string, password: string): Promise<{ user: AuthUser; sid: string; expiresAt: string }> {
+  async loginWithPlatform(
+    username: string,
+    password: string,
+    providerId?: string | null,
+  ): Promise<{ user: AuthUser; sid: string; expiresAt: string }> {
     if (this.authDisabled) throw new ServiceError(400, "当前为本地开发模式，无需登录", { code: "auth_disabled" });
     const name = username.trim();
     if (!name || !password) throw new ServiceError(400, "用户名和密码不能为空");
-    const result = await this.platformAuth.login(name, password);
-    return this.issuePlatformSession(result.user, { via: "password" });
+    const provider = this.resolveAuthProvider(providerId);
+    const result = await this.authClientFor(provider).login(name, password);
+    const user = this.userFromProvider(provider, result.user);
+    return this.issuePlatformSession(provider, user, { via: "password" });
   }
 
-  /** BFF / SSO bridge: exchange a verified Agent platform API key for an AgentHUB session. */
-  async exchangePlatformApiKey(apiKey: string): Promise<{ user: AuthUser; sid: string; expiresAt: string }> {
+  /** BFF / SSO bridge: exchange a verified identity-platform API key for an AgentHUB session. */
+  async exchangePlatformApiKey(
+    apiKey: string,
+    providerId?: string | null,
+  ): Promise<{ user: AuthUser; sid: string; expiresAt: string }> {
     if (this.authDisabled) throw new ServiceError(400, "当前为本地开发模式，无需登录", { code: "auth_disabled" });
     if (typeof apiKey !== "string" || !apiKey.trim()) throw new ServiceError(400, "缺少平台 API Key");
-    const user = await this.platformAuth.resolveApiKey(apiKey.trim());
-    return this.issuePlatformSession(user, { via: "platform_api_key" });
+    const provider = this.resolveAuthProvider(providerId);
+    const platformUser = await this.authClientFor(provider).resolveApiKey(apiKey.trim());
+    const user = this.userFromProvider(provider, platformUser);
+    return this.issuePlatformSession(provider, user, { via: "platform_api_key" });
+  }
+
+  /** Verify a platform API key per-call for HTTP MCP clients (no AgentHUB session created). */
+  async authenticatePlatformApiKey(
+    apiKey: string,
+    providerId?: string | null,
+  ): Promise<AuthUser> {
+    if (this.authDisabled) return this.localAdminUser();
+    const key = apiKey.trim();
+    if (!key) throw new ServiceError(401, "缺少平台 API Key", { code: "unauthorized" });
+    const provider = this.resolveAuthProvider(providerId);
+    const cacheKey = createHash("sha256").update(`${provider.id}\0${key}`).digest("hex");
+    const cached = this.platformApiKeyCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < 30_000) return cached.user;
+    if (this.platformApiKeyCache.size > 2000) {
+      for (const [entryKey, entry] of this.platformApiKeyCache) {
+        if (Date.now() - entry.at >= 30_000) this.platformApiKeyCache.delete(entryKey);
+      }
+    }
+    try {
+      const platformUser = await this.authClientFor(provider).resolveApiKey(key);
+      const user = this.userFromProvider(provider, platformUser);
+      this.platformApiKeyCache.set(cacheKey, { at: Date.now(), user });
+      return user;
+    } catch (error) {
+      if (error instanceof ServiceError) throw error;
+      throw new ServiceError(401, "平台 API Key 校验失败", { code: "unauthorized" });
+    }
+  }
+
+  /** Attach an additional provider identity (verified with password or API key) to the current account. */
+  async linkPlatformIdentity(
+    user: AuthUser | null | undefined,
+    input: {
+      providerId?: string | null;
+      username?: string;
+      password?: string;
+      apiKey?: string;
+    },
+  ): Promise<{ identities: Array<Record<string, unknown>>; linked: string; providerId: string }> {
+    const account = this.requireUser(user);
+    if (account.id <= 0) throw new ServiceError(400, "当前身份不支持绑定平台账号", { code: "bad_request" });
+    if (this.authDisabled) throw new ServiceError(400, "当前为本地开发模式，无需绑定账号", { code: "auth_disabled" });
+    if (!isRecord(input)) throw new ServiceError(400, "请求内容必须是 JSON 对象");
+    const provider = this.resolveAuthProvider(typeof input.providerId === "string" ? input.providerId : undefined);
+    let platformUser: AuthUser;
+    if (typeof input.apiKey === "string" && input.apiKey.trim()) {
+      platformUser = await this.authClientFor(provider).resolveApiKey(input.apiKey.trim());
+    } else if (typeof input.username === "string" && input.username.trim() && typeof input.password === "string" && input.password) {
+      platformUser = (await this.authClientFor(provider).login(input.username.trim(), input.password)).user;
+    } else {
+      throw new ServiceError(400, "请提供用户名密码或平台 API Key", { code: "bad_request" });
+    }
+    const providerRole: "admin" | "user" = platformUser.role === "admin" ? "admin" : "user";
+    const result = this.store.linkExternalIdentity(account.id, {
+      providerId: provider.id,
+      externalUserId: String(platformUser.id),
+      username: platformUser.username,
+      email: platformUser.email,
+      providerRole,
+    });
+    if (result === "conflict") {
+      throw new ServiceError(409, "该平台账号已绑定到其他 AgentHUB 用户", { code: "identity_conflict" });
+    }
+    this.store.recordAudit({
+      actor: account.username,
+      action: "auth.identity.linked",
+      targetType: "user",
+      targetId: String(account.id),
+      detail: { provider: provider.id, providerUserId: String(platformUser.id), result },
+    });
+    return { identities: this.listUserIdentities(account), linked: result, providerId: provider.id };
+  }
+
+  listUserIdentities(user: AuthUser | null | undefined): Array<Record<string, unknown>> {
+    const account = this.requireUser(user);
+    return this.store.listExternalIdentities(account.id).map((identity) => ({
+      providerId: identity.providerId,
+      providerLabel: findAuthProvider(this.authProviders, identity.providerId)?.label ?? identity.providerId,
+      providerUserId: identity.externalUserId,
+      username: identity.username,
+      email: identity.email,
+      providerRole: identity.providerRole,
+      createdAt: identity.createdAt,
+      updatedAt: identity.updatedAt,
+    }));
+  }
+
+  unlinkUserIdentity(user: AuthUser | null | undefined, providerId: string): { ok: true; identities: Array<Record<string, unknown>> } {
+    const account = this.requireUser(user);
+    const current = this.store.listExternalIdentities(account.id);
+    if (current.length <= 1) {
+      throw new ServiceError(409, "至少保留一个绑定的平台账号", { code: "last_identity" });
+    }
+    const deleted = this.store.unlinkExternalIdentity(account.id, providerId.trim().toLowerCase());
+    if (!deleted) throw new ServiceError(404, "未找到该平台绑定", { code: "not_found" });
+    this.store.recordAudit({
+      actor: account.username,
+      action: "auth.identity.unlinked",
+      targetType: "user",
+      targetId: String(account.id),
+      detail: { provider: providerId },
+    });
+    return { ok: true, identities: this.listUserIdentities(account) };
+  }
+
+  createAccessToken(user: AuthUser | null | undefined, input: { name?: unknown; expiresInDays?: unknown } = {}): {
+    token: string;
+    accessToken: Record<string, unknown>;
+  } {
+    const account = this.requireUser(user);
+    if (account.id <= 0) throw new ServiceError(400, "当前身份不支持创建访问令牌", { code: "bad_request" });
+    const name = typeof input.name === "string" && input.name.trim() ? input.name.trim().slice(0, 80) : "AgentHUB 发布令牌";
+    let expiresAt: string | null = null;
+    if (input.expiresInDays !== undefined && input.expiresInDays !== null) {
+      const days = Number(input.expiresInDays);
+      if (!Number.isFinite(days) || days <= 0 || days > 3650) {
+        throw new ServiceError(400, "expiresInDays 必须是 1 到 3650 的数字", { code: "bad_request" });
+      }
+      expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+    }
+    const token = `ahub_${randomBytes(32).toString("base64url")}`;
+    const tokenHash = createHash("sha256").update(token).digest("hex");
+    const id = globalThis.crypto.randomUUID();
+    const row = this.store.createAccessToken({
+      id,
+      accountId: account.id,
+      name,
+      tokenHash,
+      prefix: token.slice(0, 12),
+      role: account.role,
+      providerId: account.providerId ?? null,
+      externalUserId: account.providerUserId ?? null,
+      expiresAt,
+    });
+    this.store.recordAudit({
+      actor: account.username,
+      action: "auth.token.created",
+      targetType: "access_token",
+      targetId: row.id,
+      detail: { name, prefix: row.prefix, role: row.role },
+    });
+    return { token, accessToken: this.accessTokenView(row) };
+  }
+
+  private accessTokenView(row: ReturnType<HubStore["createAccessToken"]>): Record<string, unknown> {
+    return {
+      id: row.id,
+      name: row.name,
+      prefix: row.prefix,
+      role: row.role,
+      providerId: row.providerId,
+      createdAt: row.createdAt,
+      lastUsedAt: row.lastUsedAt,
+      expiresAt: row.expiresAt,
+    };
+  }
+
+  listAccessTokens(user: AuthUser | null | undefined): Array<Record<string, unknown>> {
+    const account = this.requireUser(user);
+    return this.store.listAccessTokens(account.id).map((row) => this.accessTokenView(row));
+  }
+
+  revokeAccessToken(user: AuthUser | null | undefined, id: string): { ok: true } {
+    const account = this.requireUser(user);
+    const deleted = this.store.revokeAccessToken(account.id, id);
+    if (!deleted) throw new ServiceError(404, "访问令牌不存在", { code: "not_found" });
+    this.store.recordAudit({
+      actor: account.username,
+      action: "auth.token.revoked",
+      targetType: "access_token",
+      targetId: id,
+    });
+    return { ok: true };
+  }
+
+  authenticateAccessToken(token: string): AuthUser | null {
+    if (!token.startsWith("ahub_")) return null;
+    const tokenHash = createHash("sha256").update(token).digest("hex");
+    const row = this.store.findAccessTokenByHash(tokenHash);
+    if (!row) return null;
+    const account = this.store.getAccount(row.accountId);
+    if (!account) return null;
+    return {
+      id: row.accountId,
+      username: account.username || "user",
+      email: account.email,
+      role: row.role === "admin" ? "admin" : "user",
+      providerId: row.providerId ?? "token",
+      providerUserId: row.externalUserId ?? row.id,
+      providerRole: row.role === "admin" ? "admin" : "user",
+    };
   }
 
   logoutSession(sid: string | null | undefined, user?: AuthUser | null): void {
     if (sid) this.store.deleteSession(this.hashSessionId(sid));
     if (user) {
-      this.store.recordAudit({ actor: user.username, action: "auth.logout", targetType: "user", targetId: String(user.id) });
+      this.store.recordAudit({
+        actor: user.username,
+        action: "auth.logout",
+        targetType: "user",
+        targetId: String(user.id),
+        detail: user.providerId ? { provider: user.providerId } : undefined,
+      });
     }
   }
 
@@ -454,6 +798,8 @@ export class HubService {
       sourcePath?: string;
       format?: ImportFormat;
       owner?: { id: number; username: string };
+      packageType?: PackageType;
+      apkgOptions?: Record<string, unknown> | null;
     },
     actor: string,
   ): { import: ImportRow; validation: BundleValidationReport; stagedDir: string } {
@@ -476,6 +822,8 @@ export class HubService {
       actor,
       ownerId: meta.owner?.id ?? null,
       ownerUsername: meta.owner?.username ?? null,
+      packageType: meta.packageType ?? "plain",
+      apkgOptions: meta.apkgOptions ?? null,
     });
     this.store.recordAudit({
       actor,
@@ -531,12 +879,231 @@ export class HubService {
     return [...names].sort();
   }
 
+  getApkgCapabilities() {
+    return this.apkg.status();
+  }
+
+  private packageTypeConflict(name: string, packageType: PackageType): { existingType: PackageType; requestedType: PackageType } | null {
+    const meta = this.store.getPackageMeta(name);
+    if (meta && meta.packageType !== packageType) {
+      return { existingType: meta.packageType, requestedType: packageType };
+    }
+    const versions = this.store.listVersions(name);
+    const mismatched = versions.find((version) => version.packageType !== packageType);
+    if (mismatched) return { existingType: mismatched.packageType, requestedType: packageType };
+    return null;
+  }
+
+  private assertPackageTypeCompatible(name: string, packageType: PackageType): void {
+    const conflict = this.packageTypeConflict(name, packageType);
+    if (!conflict) return;
+    const typeLabel = (type: PackageType) => (type === "apkg" ? "加密 APKG 包" : "普通明文压缩包");
+    throw new ServiceError(409, `配置包 ${name} 的类型是${typeLabel(conflict.existingType)}，不能以${typeLabel(conflict.requestedType)}发布新版本`, {
+      code: "package_type_mismatch",
+      details: conflict,
+    });
+  }
+
+  private previewExistingInfo(
+    name: string,
+    version: string,
+    user: AuthUser,
+  ): {
+    existingMeta: ReturnType<HubStore["getPackageMeta"]>;
+    existingVersion: VersionRow | null;
+    existingPackage: Record<string, unknown> | null;
+    canPublish: boolean;
+    typeConflict: { existingType: PackageType; requestedType: PackageType } | null;
+  } {
+    const existingMeta = this.store.getPackageMeta(name);
+    const existingPackageRow = this.store.getPackage(name);
+    const existingVersion = this.store.getVersion(name, version);
+    const canOverwrite = !existingMeta
+      ? !existingPackageRow || user.role === "admin"
+      : existingMeta.ownerId === 0
+        ? user.role === "admin"
+        : existingMeta.ownerId === user.id || user.role === "admin";
+    return {
+      existingMeta,
+      existingVersion,
+      existingPackage: existingMeta
+        ? {
+            name,
+            ownerUsername: existingMeta.ownerUsername,
+            official: existingMeta.ownerId === 0,
+            packageType: existingMeta.packageType,
+            canPublishNewVersion: existingMeta.ownerId === user.id || user.role === "admin",
+          }
+        : null,
+      canPublish: canOverwrite && !existingVersion,
+      typeConflict: null,
+    };
+  }
+
+  private syntheticApkgValidation(header: ApkgHeader, bytes: number, fingerprint: string): BundleValidationReport {
+    return {
+      schemaVersion: 1,
+      ok: true,
+      checkedAt: nowIso(),
+      package: { name: header.name, title: header.title, version: header.version ?? "0.0.0" },
+      issues: [
+        {
+          code: "apkg-opaque",
+          severity: "info",
+          message: "加密 APKG 包仅解析明文头；不保存、不导出明文内容，完整校验由 pi-web 导入时执行",
+        },
+      ],
+      summary: { errors: 0, warnings: 0, infos: 1, files: 0, bytes },
+    };
+  }
+
+  private previewPublishApkgBytes(
+    buffer: Buffer,
+    options: { filename?: string; user: AuthUser | null | undefined },
+  ): Record<string, unknown> {
+    const user = this.requireUser(options.user);
+    let header: ApkgHeader;
+    try {
+      header = readApkgHeader(buffer);
+    } catch (error) {
+      throw new ServiceError(400, `加密包解析失败：${error instanceof Error ? error.message : String(error)}`, {
+        code: "import_failed",
+      });
+    }
+    if (normalizeBundleName(header.name).name !== header.name) {
+      throw new ServiceError(400, `加密包包名不合法：${header.name}`, { code: "import_failed" });
+    }
+    const version = header.version?.trim() ?? "";
+    if (!version) throw new ServiceError(400, "加密包头部缺少版本号", { code: "import_failed" });
+    const fingerprint = sha256Hex(buffer);
+    const stagingId = globalThis.crypto.randomUUID();
+    const stagedDir = join(this.stagingRoot, stagingId);
+    mkdirSync(stagedDir, { recursive: true });
+    writeFileSync(join(stagedDir, "package.apkg"), buffer);
+    const validation = this.syntheticApkgValidation(header, buffer.length, fingerprint);
+    const report = {
+      ...validation,
+      detectedFormat: "apkg",
+      generatedAt: nowIso(),
+      source: { path: options.filename ?? "package.apkg", digest: `sha256:${fingerprint}` },
+      apkg: { header, fingerprint, recipient: header.recipient, license: header.license },
+      mapped: [],
+      adapted: [],
+      unsupported: [],
+      findings: [
+        { severity: "info", code: "apkg-opaque", message: "加密 APKG 包：只保存密文信封与明文头元数据，不保存明文包" },
+      ],
+      requiresReview: false,
+    };
+    const row = this.store.createImport({
+      format: "apkg",
+      filename: options.filename ?? "package.apkg",
+      sourcePath: null,
+      sourceDigest: `sha256:${fingerprint}`,
+      digest: fingerprint,
+      packageName: header.name,
+      packageVersion: version,
+      report: report as unknown as Record<string, unknown>,
+      stagedRef: stagingId,
+      status: "previewed",
+      actor: user.username,
+      ownerId: user.id,
+      ownerUsername: user.username,
+      packageType: "apkg",
+      apkgOptions: null,
+    });
+    this.store.recordAudit({
+      actor: user.username,
+      action: "import.previewed",
+      targetType: "import",
+      targetId: row.id,
+      detail: { format: "apkg", package: `${header.name}@${version}`, digest: fingerprint, packageType: "apkg" },
+    });
+    const skills: string[] = [];
+    const category = inferCategory({
+      name: header.name,
+      title: header.title,
+      description: header.description,
+      tags: [],
+      skills,
+    });
+    const existing = this.previewExistingInfo(header.name, version, user);
+    const typeConflict = this.packageTypeConflict(header.name, "apkg");
+    return {
+      import: row,
+      validation,
+      packageType: "apkg",
+      draft: {
+        name: header.name,
+        title: header.title,
+        description: header.description ?? "",
+        version,
+        tags: [],
+        prompts: [],
+        whenToUse: "",
+        skills,
+        source: { format: "apkg-upload", fingerprint },
+        packageType: "apkg",
+      },
+      apkg: {
+        mode: "uploaded",
+        header,
+        fingerprint,
+        recipient: header.recipient,
+        license: header.license,
+        bytes: buffer.length,
+      },
+      suggestions: { category, icon: defaultIconForCategory(category) },
+      existingPackage: existing.existingPackage,
+      canPublish: existing.canPublish && !typeConflict,
+      ...(typeConflict ? { typeConflict } : {}),
+      apkgCapabilities: this.getApkgCapabilities(),
+    };
+  }
+
   /** Preview a user-uploaded bundle for publishing (staged; requires login). */
   async previewPublishZip(
     buffer: Uint8Array,
-    options: { filename?: string; user: AuthUser | null | undefined },
+    options: {
+      filename?: string;
+      user: AuthUser | null | undefined;
+      packageType?: unknown;
+      apkgOptions?: unknown;
+    },
   ): Promise<Record<string, unknown>> {
     const user = this.requireUser(options.user);
+    const rawType = options.packageType;
+    if (rawType !== undefined && rawType !== null && rawType !== "" && rawType !== "plain" && rawType !== "apkg") {
+      throw badRequest("packageType 必须是 plain 或 apkg");
+    }
+    const requestedType: PackageType = rawType === "apkg" ? "apkg" : "plain";
+    if (isApkgBytes(buffer)) {
+      if (rawType === "plain") {
+        throw new ServiceError(400, "这是加密 .apkg 文件，包类型必须为 apkg", { code: "package_type_mismatch" });
+      }
+      return this.previewPublishApkgBytes(Buffer.from(buffer), { filename: options.filename, user });
+    }
+    if (requestedType === "apkg") {
+      const capabilities = this.getApkgCapabilities();
+      if (!capabilities.available) {
+        throw new ServiceError(503, capabilities.error ?? "加密打包服务不可用", { code: "apkg_unavailable" });
+      }
+      const normalizedOptions = normalizeApkgOptions(options.apkgOptions);
+      if (normalizedOptions.watermarkMd && !capabilities.watermarkAvailable) {
+        throw new ServiceError(400, "当前未配置水印客户标识，不能开启 watermarkMd", { code: "apkg_watermark_unavailable" });
+      }
+      return this.previewPublishPlainWithType(buffer, options, user, "apkg", apkgOptionsToJson(normalizedOptions));
+    }
+    return this.previewPublishPlainWithType(buffer, options, user, "plain", null);
+  }
+
+  private async previewPublishPlainWithType(
+    buffer: Uint8Array,
+    options: { filename?: string },
+    user: AuthUser,
+    packageType: PackageType,
+    apkgOptions: Record<string, unknown> | null,
+  ): Promise<Record<string, unknown>> {
     let result: ImportResult;
     try {
       result = await importZipBuffer(buffer, { filename: options.filename });
@@ -547,7 +1114,12 @@ export class HubService {
     }
     const staged = this.stageImportResult(
       result,
-      { filename: options.filename, owner: { id: user.id, username: user.username } },
+      {
+        filename: options.filename,
+        owner: { id: user.id, username: user.username },
+        packageType,
+        apkgOptions,
+      },
       user.username,
     );
     const pkg = result.draft.package;
@@ -559,17 +1131,12 @@ export class HubService {
       tags: pkg.tags,
       skills,
     });
-    const existingMeta = this.store.getPackageMeta(pkg.name);
-    const existingPackageRow = this.store.getPackage(pkg.name);
-    const existingVersion = this.store.getVersion(pkg.name, pkg.version);
-    const canOverwrite = !existingMeta
-      ? !existingPackageRow || user.role === "admin"
-      : existingMeta.ownerId === 0
-        ? user.role === "admin"
-        : existingMeta.ownerId === user.id || user.role === "admin";
+    const existing = this.previewExistingInfo(pkg.name, pkg.version, user);
+    const typeConflict = this.packageTypeConflict(pkg.name, packageType);
     return {
       import: staged.import,
       validation: staged.validation,
+      packageType,
       draft: {
         name: pkg.name,
         title: pkg.title,
@@ -581,25 +1148,23 @@ export class HubService {
         skills,
         source: pkg.source ?? null,
       },
+      ...(packageType === "apkg"
+        ? { apkg: { mode: "pack-on-publish", options: apkgOptions } }
+        : {}),
       suggestions: { category, icon: defaultIconForCategory(category) },
-      existingPackage: existingMeta
-        ? {
-            name: pkg.name,
-            ownerUsername: existingMeta.ownerUsername,
-            official: existingMeta.ownerId === 0,
-            canPublishNewVersion: existingMeta.ownerId === user.id || user.role === "admin",
-          }
-        : null,
-      canPublish: canOverwrite && !existingVersion,
+      existingPackage: existing.existingPackage,
+      canPublish: existing.canPublish && !typeConflict,
+      ...(typeConflict ? { typeConflict } : {}),
+      apkgCapabilities: this.getApkgCapabilities(),
     };
   }
 
-  /** Publish a staged upload as the calling user's configuration bundle. */
-  publishImport(
+  /** Publish a staged upload as the calling user's Agents package (plain zip or .apkg). */
+  async publishImport(
     importId: string,
     input: Record<string, unknown>,
     user: AuthUser | null | undefined,
-  ): { import: ImportRow; version: VersionRow; validation: BundleValidationReport; package: Record<string, unknown> } {
+  ): Promise<{ import: ImportRow; version: VersionRow; validation: BundleValidationReport; package: Record<string, unknown> }> {
     const author = this.requireUser(user);
     if (!isRecord(input)) throw badRequest("请求内容必须是 JSON 对象");
     const row = this.store.getImport(importId);
@@ -611,6 +1176,12 @@ export class HubService {
     if (!row.stagedRef) throw new ServiceError(409, "发布草稿缺少暂存文件，请重新上传");
     const stagedDir = join(this.stagingRoot, row.stagedRef);
     if (!existsSync(stagedDir)) throw new ServiceError(409, "发布草稿暂存文件已失效，请重新上传");
+    const packageType: PackageType = row.packageType === "apkg" ? "apkg" : "plain";
+    if (input.packageType !== undefined && input.packageType !== null && input.packageType !== packageType) {
+      throw badRequest("包类型与上传预览不一致，请重新上传预览");
+    }
+    if (row.format === "apkg") return this.publishOpaqueApkg(row, stagedDir, input, author);
+
     const loaded = loadBundleFromDirectory(stagedDir);
     if (!loaded.draft) throw new ServiceError(422, "无法读取暂存配置包");
     const pkg = { ...loaded.draft.package };
@@ -676,13 +1247,65 @@ export class HubService {
         code: "package_name_taken",
       });
     }
+    this.assertPackageTypeCompatible(pkg.name, packageType);
     if (this.store.getVersion(pkg.name, pkg.version)) {
       throw new ServiceError(409, `版本 ${pkg.name}@${pkg.version} 已存在，请更新 .pi/bundle.json 的 version 后再发布`, {
         code: "version_exists",
       });
     }
-    const artifact = this.artifacts.writeDraft(modifiedDraft);
     const now = nowIso();
+    let digest: string;
+    let manifest: Record<string, unknown>;
+    let source: Record<string, unknown>;
+    let report: Record<string, unknown>;
+    let apkgMeta: Record<string, unknown> | null = null;
+    if (packageType === "apkg") {
+      const options = normalizeApkgOptions(row.apkgOptions ?? input.apkgOptions);
+      const capabilities = this.apkg.status();
+      if (!capabilities.available) {
+        throw new ServiceError(503, capabilities.error ?? "加密打包服务不可用", { code: "apkg_unavailable" });
+      }
+      if (options.watermarkMd && !capabilities.watermarkAvailable) {
+        throw new ServiceError(400, "当前未配置水印客户标识，不能开启 watermarkMd", { code: "apkg_watermark_unavailable" });
+      }
+      const zipBuffer = await draftToZip(modifiedDraft);
+      const packed = await this.apkg.pack(zipBuffer, options, {
+        name: pkg.name,
+        title: pkg.title,
+        description: pkg.description,
+        version: pkg.version,
+        channel: pkg.channel ?? "stable",
+      });
+      const stored = this.apkgArtifacts.put(packed.bytes);
+      digest = stored.digest;
+      manifest = { name: pkg.name, title: pkg.title, description: pkg.description, version: pkg.version, channel: pkg.channel ?? "stable" };
+      report = validation as unknown as Record<string, unknown>;
+      source = {
+        format: "agenthub-apkg",
+        owner: author.username,
+        recipient: packed.header.recipient,
+        ...(packed.header.buyer ? { buyer: packed.header.buyer } : {}),
+      };
+      apkgMeta = {
+        mode: "packed",
+        header: packed.header,
+        recipient: packed.header.recipient,
+        license: packed.header.license,
+        fingerprint: packed.fingerprint,
+        sha256: stored.digest,
+        bytes: packed.bytes.length,
+        options: apkgOptionsToJson(options),
+        skills,
+      };
+    } else {
+      const artifact = this.artifacts.writeDraft(modifiedDraft);
+      digest = artifact.digest;
+      manifest = pkg as unknown as Record<string, unknown>;
+      report = validation as unknown as Record<string, unknown>;
+      source = pkg.source
+        ? (pkg.source as unknown as Record<string, unknown>)
+        : { format: "agenthub-publish", owner: author.username };
+    }
     this.store.upsertPackage(pkg.name, pkg.title, pkg.description ?? null);
     const version = this.store.saveVersion({
       packageName: pkg.name,
@@ -690,25 +1313,29 @@ export class HubService {
       channel: pkg.channel ?? "stable",
       title: pkg.title,
       description: pkg.description ?? null,
-      manifest: pkg as unknown as Record<string, unknown>,
-      source: pkg.source ? (pkg.source as unknown as Record<string, unknown>) : { format: "agenthub-publish", owner: author.username },
-      digest: artifact.digest,
-      artifactRef: artifact.digest,
+      manifest,
+      source,
+      digest,
+      artifactRef: digest,
       status: "published",
-      report: row.report,
+      report,
       createdAt: now,
       publishedAt: now,
+      packageType,
+      apkgMeta,
     });
     if (!existingMeta) {
       this.store.ensurePackageMeta(pkg.name, {
         ownerId: author.id,
         ownerUsername: author.username,
+        packageType,
         category,
         icon,
         featured: false,
       });
     } else {
       this.store.updatePackageMeta(pkg.name, {
+        packageType,
         category,
         icon,
         titleOverride: null,
@@ -719,7 +1346,7 @@ export class HubService {
     const updatedImport = this.store.updateImport(importId, {
       status: "applied",
       appliedAt: now,
-      digest: artifact.digest,
+      digest,
       packageName: pkg.name,
       packageVersion: pkg.version,
     })!;
@@ -729,9 +1356,189 @@ export class HubService {
       action: "package.published",
       targetType: "package",
       targetId: `${pkg.name}@${pkg.version}`,
-      detail: { importId, digest: artifact.digest, category, icon, version: pkg.version },
+      detail: { importId, digest, category, icon, version: pkg.version, packageType },
     });
     return { import: updatedImport, version, validation, package: this.getPackage(pkg.name, author).package as Record<string, unknown> };
+  }
+
+  private publishOpaqueApkg(
+    row: ImportRow,
+    stagedDir: string,
+    input: Record<string, unknown>,
+    author: AuthUser,
+  ): { import: ImportRow; version: VersionRow; validation: BundleValidationReport; package: Record<string, unknown> } {
+    const apkgFile = join(stagedDir, "package.apkg");
+    if (!existsSync(apkgFile)) throw new ServiceError(409, "发布草稿缺少加密包文件，请重新上传");
+    const buffer = readFileSync(apkgFile);
+    const digest = sha256Hex(buffer);
+    if (row.digest && row.digest !== digest) {
+      throw new ServiceError(409, "staged bundle changed since preview; re-import", { code: "staging_digest_mismatch" });
+    }
+    let header: ApkgHeader;
+    try {
+      header = readApkgHeader(buffer);
+    } catch (error) {
+      throw new ServiceError(422, `加密包无法读取：${error instanceof Error ? error.message : String(error)}`, { code: "import_unreadable" });
+    }
+    if (normalizeBundleName(header.name).name !== header.name) {
+      throw new ServiceError(422, `加密包包名不合法：${header.name}`, { code: "import_unreadable" });
+    }
+    const versionText = header.version?.trim() ?? "";
+    if (!versionText) throw new ServiceError(422, "加密包缺少版本号", { code: "import_unreadable" });
+    if (input.version !== undefined && (typeof input.version !== "string" || input.version.trim() !== versionText)) {
+      throw new ServiceError(400, "加密包的版本号已写入包体，不能修改；请重新打包后上传", { code: "version_locked" });
+    }
+    const existingMeta = this.store.getPackageMeta(header.name);
+    const existingPackage = this.store.getPackage(header.name);
+    if (existingMeta) {
+      if (existingMeta.ownerId === 0 && author.role !== "admin") {
+        throw new ServiceError(403, `名称 ${header.name} 已被官方配置包占用，请修改包名后重新打包发布`, {
+          code: "package_name_reserved",
+        });
+      }
+      if (existingMeta.ownerId !== 0 && existingMeta.ownerId !== author.id && author.role !== "admin") {
+        throw new ServiceError(403, `名称 ${header.name} 已被其他用户使用，请修改包名后再发布`, {
+          code: "package_name_taken",
+        });
+      }
+    } else if (existingPackage && author.role !== "admin") {
+      throw new ServiceError(403, `名称 ${header.name} 已被占用，请修改包名后再发布`, { code: "package_name_taken" });
+    }
+    this.assertPackageTypeCompatible(header.name, "apkg");
+    if (this.store.getVersion(header.name, versionText)) {
+      throw new ServiceError(409, `版本 ${header.name}@${versionText} 已存在，请更新版本号后重新打包`, {
+        code: "version_exists",
+      });
+    }
+    let titleOverride: string | null = null;
+    if (input.title !== undefined) {
+      if (typeof input.title !== "string" || !input.title.trim()) throw badRequest("标题不能为空");
+      const value = input.title.trim().slice(0, 200);
+      if (value !== header.title) titleOverride = value;
+    }
+    let descriptionOverride: string | null = null;
+    if (input.description !== undefined) {
+      if (input.description !== null && typeof input.description !== "string") throw badRequest("描述必须是字符串");
+      const value = typeof input.description === "string" ? input.description.trim().slice(0, 5000) : "";
+      const base = header.description ?? "";
+      if (value !== base) descriptionOverride = value || null;
+    }
+    let tagsOverride: string[] | null = null;
+    if (input.tags !== undefined) {
+      const raw = Array.isArray(input.tags)
+        ? input.tags
+        : typeof input.tags === "string"
+          ? input.tags.split(/[,，]/).map((item) => item.trim()).filter(Boolean)
+          : null;
+      if (!raw) throw badRequest("标签必须是数组或逗号分隔的字符串");
+      tagsOverride = normalizeTags(raw) ?? null;
+    }
+    const skills: string[] = [];
+    let category: string;
+    if (input.category === undefined || input.category === null || input.category === "") {
+      category = inferCategory({ name: header.name, title: header.title, description: header.description, tags: tagsOverride ?? [], skills });
+    } else if (isKnownCategory(input.category)) {
+      category = input.category;
+    } else {
+      throw badRequest("无效的分类");
+    }
+    const iconInput = typeof input.icon === "string" ? input.icon.trim().slice(0, 16) : "";
+    const icon = iconInput || defaultIconForCategory(category);
+    const stored = this.apkgArtifacts.put(buffer);
+    if (stored.digest !== digest) {
+      throw new ServiceError(409, "加密包摘要不一致，请重新上传", { code: "staging_digest_mismatch" });
+    }
+    const now = nowIso();
+    const report = row.report && typeof row.report === "object" ? row.report : (this.syntheticApkgValidation(header, buffer.length, digest) as unknown as Record<string, unknown>);
+    const validation: BundleValidationReport = {
+      schemaVersion: 1,
+      ok: true,
+      checkedAt: typeof report.checkedAt === "string" ? report.checkedAt : now,
+      package: { name: header.name, title: header.title, version: versionText },
+      issues: Array.isArray(report.issues) ? (report.issues as BundleValidationReport["issues"]) : [],
+      summary:
+        report.summary && typeof report.summary === "object"
+          ? (report.summary as BundleValidationReport["summary"])
+          : { errors: 0, warnings: 0, infos: 1, files: 0, bytes: buffer.length },
+    };
+    this.store.upsertPackage(header.name, header.title, header.description ?? null);
+    const apkgMeta = {
+      mode: "uploaded",
+      header,
+      recipient: header.recipient,
+      license: header.license,
+      fingerprint: digest,
+      sha256: digest,
+      bytes: buffer.length,
+      skills,
+    };
+    const version = this.store.saveVersion({
+      packageName: header.name,
+      version: versionText,
+      channel: header.channel ?? "stable",
+      title: header.title,
+      description: header.description ?? null,
+      manifest: {
+        name: header.name,
+        title: header.title,
+        ...(header.description ? { description: header.description } : {}),
+        version: versionText,
+        channel: header.channel ?? "stable",
+      },
+      source: {
+        format: "apkg-upload",
+        owner: author.username,
+        recipient: header.recipient,
+        ...(header.buyer ? { buyer: header.buyer } : {}),
+      },
+      digest,
+      artifactRef: digest,
+      status: "published",
+      report,
+      createdAt: now,
+      publishedAt: now,
+      packageType: "apkg",
+      apkgMeta,
+    });
+    if (!existingMeta) {
+      this.store.ensurePackageMeta(header.name, {
+        ownerId: author.id,
+        ownerUsername: author.username,
+        packageType: "apkg",
+        category,
+        icon,
+        featured: false,
+      });
+    }
+    this.store.updatePackageMeta(header.name, {
+      packageType: "apkg",
+      category,
+      icon,
+      titleOverride,
+      descriptionOverride,
+      tagsOverride,
+    });
+    const updatedImport = this.store.updateImport(row.id, {
+      status: "applied",
+      appliedAt: now,
+      digest,
+      packageName: header.name,
+      packageVersion: versionText,
+    })!;
+    rmSync(stagedDir, { recursive: true, force: true });
+    this.store.recordAudit({
+      actor: author.username,
+      action: "package.published",
+      targetType: "package",
+      targetId: `${header.name}@${versionText}`,
+      detail: { importId: row.id, digest, category, icon, version: versionText, packageType: "apkg", recipient: header.recipient },
+    });
+    return {
+      import: updatedImport,
+      version,
+      validation,
+      package: this.getPackage(header.name, author).package as Record<string, unknown>,
+    };
   }
 
   updatePackageMetaForUser(name: string, input: Record<string, unknown>, user: AuthUser | null | undefined): Record<string, unknown> {
@@ -812,7 +1619,7 @@ export class HubService {
     name: string,
     version: string,
     user: AuthUser | null | undefined,
-  ): { installs: number; downloadUrl: string; steps: string[] } {
+  ): { installs: number; downloadUrl: string; steps: string[]; packageType: PackageType } {
     const author = this.requireUser(user);
     const row = this.requireVersion(name, version);
     const meta = this.store.incrementPackageStat(row.packageName, "installs", 1);
@@ -821,15 +1628,24 @@ export class HubService {
       action: "package.installed",
       targetType: "package",
       targetId: `${row.packageName}@${version}`,
+      detail: { packageType: row.packageType },
     });
+    const apkg = row.packageType === "apkg";
     return {
       installs: meta.installs,
       downloadUrl: `/api/v1/packages/${encodeURIComponent(row.packageName)}/versions/${encodeURIComponent(version)}/export`,
-      steps: [
-        "点击「下载配置包」保存 zip 文件。",
-        "打开 pi-web：设置 → Agents 管理 → 上传模板，选择刚下载的 zip。",
-        "在项目菜单选择「套用配置模板…」，或新建项目时选择该配置包即可使用。",
-      ],
+      packageType: row.packageType,
+      steps: apkg
+        ? [
+            "点击「下载加密包」保存 .apkg 文件（仅提供密文包，不提供明文导出）。",
+            "打开 pi-web：设置 → Agents 管理 → 上传模板，选择刚下载的 .apkg 文件。",
+            "在项目菜单选择「套用配置模板…」，或新建项目时选择该配置包即可使用；导入受许可有效期/次数约束。",
+          ]
+        : [
+            "点击「下载配置包」保存 zip 文件。",
+            "打开 pi-web：设置 → Agents 管理 → 上传模板，选择刚下载的 zip。",
+            "在项目菜单选择「套用配置模板…」，或新建项目时选择该配置包即可使用。",
+          ],
     };
   }
 
@@ -1127,7 +1943,10 @@ export class HubService {
         source = latestManifest.source as Record<string, unknown>;
       }
       const skills = new Set<string>();
-      if (latest) {
+      if (latest?.packageType === "apkg") {
+        const storedSkills = latest.apkgMeta?.skills;
+        if (Array.isArray(storedSkills)) for (const skill of storedSkills) if (typeof skill === "string") skills.add(skill);
+      } else if (latest) {
         try {
           for (const file of this.artifacts.listFiles(latest.artifactRef)) {
             const parts = file.split("/");
@@ -1184,6 +2003,8 @@ export class HubService {
           ownerName: meta.ownerUsername,
           ownerUsername: meta.ownerUsername,
           official: meta.ownerId === 0,
+          packageType: latest?.packageType ?? meta.packageType,
+          encrypted: (latest?.packageType ?? meta.packageType) === "apkg",
           featured: meta.featured,
           downloads: meta.downloads,
           installs: meta.installs,
@@ -1195,6 +2016,7 @@ export class HubService {
           source,
           latestVersion: latest?.version ?? null,
           latestStatus: latest?.status ?? null,
+          latestPackageType: latest?.packageType ?? "plain",
           versionCount: versions.length,
           createdAt: pkg.createdAt,
           updatedAt: pkg.updatedAt,
@@ -1205,6 +2027,7 @@ export class HubService {
             .map((row) => ({
               version: row.version,
               status: row.status,
+              packageType: row.packageType,
               digest: row.digest,
               createdAt: row.createdAt,
               publishedAt: row.publishedAt,
@@ -1281,7 +2104,10 @@ export class HubService {
       if (Array.isArray(manifestTags)) for (const tag of manifestTags) if (typeof tag === "string") tags.add(tag);
     }
     const skills = new Set<string>();
-    if (latest) {
+    if (latest?.packageType === "apkg") {
+      const storedSkills = latest.apkgMeta?.skills;
+      if (Array.isArray(storedSkills)) for (const skill of storedSkills) if (typeof skill === "string") skills.add(skill);
+    } else if (latest) {
       try {
         for (const file of this.artifacts.listFiles(latest.artifactRef)) {
           const parts = file.split("/");
@@ -1325,6 +2151,9 @@ export class HubService {
       ownerName: meta.ownerUsername,
       ownerUsername: meta.ownerUsername,
       official: meta.ownerId === 0,
+      packageType: latest?.packageType ?? meta.packageType,
+      encrypted: (latest?.packageType ?? meta.packageType) === "apkg",
+      latestVersion: latest?.version ?? null,
       featured: meta.featured,
       downloads: meta.downloads,
       installs: meta.installs,
@@ -1346,36 +2175,77 @@ export class HubService {
     return row;
   }
 
+  getVersionRow(name: string, version: string): VersionRow {
+    return this.requireVersion(name, version);
+  }
+
+  private validationForVersion(row: VersionRow): BundleValidationReport {
+    if (row.packageType !== "apkg") return validateBundleDraft(this.artifacts.loadDraft(row.artifactRef));
+    const stored = row.report;
+    if (stored && typeof stored === "object" && Array.isArray((stored as { issues?: unknown }).issues)) {
+      return stored as unknown as BundleValidationReport;
+    }
+    return {
+      schemaVersion: 1,
+      ok: true,
+      checkedAt: nowIso(),
+      package: { name: row.packageName, title: row.title, version: row.version },
+      issues: [
+        {
+          code: "apkg-opaque",
+          severity: "info",
+          message: "加密 APKG 包仅解析明文头；不保存、不导出明文内容",
+        },
+      ],
+      summary: { errors: 0, warnings: 0, infos: 1, files: 0, bytes: Number(row.apkgMeta?.bytes ?? 0) },
+    };
+  }
+
   getVersionDetail(name: string, version: string): {
     version: VersionRow;
     files: string[];
+    filesWithheld?: boolean;
     validation: BundleValidationReport;
+    apkg?: Record<string, unknown> | null;
   } {
     const row = this.requireVersion(name, version);
+    if (row.packageType === "apkg") {
+      return {
+        version: row,
+        files: [],
+        filesWithheld: true,
+        validation: this.validationForVersion(row),
+        apkg: row.apkgMeta,
+      };
+    }
     const draft = this.artifacts.loadDraft(row.artifactRef);
     return {
       version: row,
       files: this.artifacts.listFiles(row.artifactRef),
       validation: validateBundleDraft(draft),
+      apkg: null,
     };
   }
 
   validateVersion(name: string, version: string, actor = "local"): BundleValidationReport {
     const row = this.requireVersion(name, version);
-    const report = validateBundleDraft(this.artifacts.loadDraft(row.artifactRef));
+    const report = this.validationForVersion(row);
     this.store.recordAudit({
       actor,
       action: "validation.run",
       targetType: "package",
       targetId: `${name}@${version}`,
       outcome: report.ok ? "success" : "failure",
-      detail: { errors: report.summary.errors, warnings: report.summary.warnings },
+      detail: { errors: report.summary.errors, warnings: report.summary.warnings, packageType: row.packageType },
     });
     return report;
   }
 
   getVersionFile(name: string, version: string, relativePath: string): { path: string; size: number; content?: string; base64?: string } {
     const row = this.requireVersion(name, version);
+    if (row.packageType === "apkg") {
+      throw new ServiceError(403, "加密 APKG 配置包不提供明文文件预览", { code: "encrypted_package" });
+    }
     let file: { path: string; content: Buffer };
     try {
       file = this.artifacts.readFile(row.artifactRef, relativePath);
@@ -1391,7 +2261,7 @@ export class HubService {
 
   publishVersion(name: string, version: string, actor = "local"): VersionRow {
     const row = this.requireVersion(name, version);
-    const validation = validateBundleDraft(this.artifacts.loadDraft(row.artifactRef));
+    const validation = this.validationForVersion(row);
     if (!validation.ok) {
       throw new ServiceError(422, "bundle validation failed; cannot publish", { code: "validation_failed", details: validation });
     }
@@ -1409,10 +2279,24 @@ export class HubService {
 
   async exportVersionZip(name: string, version: string, actor = "local"): Promise<{ filename: string; buffer: Buffer }> {
     const row = this.requireVersion(name, version);
-    const buffer = await this.artifacts.zip(row.artifactRef);
+    let filename: string;
+    let buffer: Buffer;
+    if (row.packageType === "apkg") {
+      filename = `${name}-${version}.apkg`;
+      buffer = this.apkgArtifacts.get(row.digest);
+    } else {
+      filename = `${name}-${version}.zip`;
+      buffer = await this.artifacts.zip(row.artifactRef);
+    }
     this.store.incrementPackageStat(row.packageName, "downloads", 1);
-    this.store.recordAudit({ actor, action: "package.exported", targetType: "package", targetId: `${name}@${version}` });
-    return { filename: `${name}-${version}.zip`, buffer };
+    this.store.recordAudit({
+      actor,
+      action: "package.exported",
+      targetType: "package",
+      targetId: `${name}@${version}`,
+      detail: { packageType: row.packageType },
+    });
+    return { filename, buffer };
   }
 
   async exportPackagesZip(items: Array<{ name?: unknown; version?: unknown }>, actor = "local"): Promise<{ filename: string; buffer: Buffer }> {
@@ -1435,6 +2319,22 @@ export class HubService {
     const fixedDate = new Date("2020-01-01T00:00:00Z");
     const manifest: Array<Record<string, unknown>> = [];
     for (const { name, version } of resolved) {
+      if (version.packageType === "apkg") {
+        const bytes = this.apkgArtifacts.get(version.digest);
+        zip.file(`${name}/${version.version}/${name}-${version.version}.apkg`, bytes, { date: fixedDate });
+        manifest.push({
+          name,
+          version: version.version,
+          title: version.title,
+          description: version.description,
+          digest: version.digest,
+          status: version.status,
+          packageType: "apkg",
+          fileName: `${name}-${version.version}.apkg`,
+          source: version.source,
+        });
+        continue;
+      }
       const draft = this.artifacts.loadDraft(version.artifactRef);
       zip.file(`${name}/${version.version}/.pi/bundle.json`, `${JSON.stringify(draft.package, null, 2)}\n`, { date: fixedDate });
       for (const file of draft.files) {
@@ -1451,6 +2351,7 @@ export class HubService {
         description: version.description,
         digest: version.digest,
         status: version.status,
+        packageType: "plain",
         source: version.source,
       });
     }

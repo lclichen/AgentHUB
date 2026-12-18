@@ -1,6 +1,6 @@
 # AgentHUB MCP 服务、发布 Agent 与 apkg 融合设计（提案）
 
-> 状态：**设计提案（2026-12-18）**，尚未实现 MCP server / 发布 Agent bundle / apkg release API。
+> 状态：**2026-12-18 已实现 HTTP MCP + share_file 上传 + 两类包（plain/apkg）+ 服务端 apkg-publisher 打包 + 多平台身份**；本文档 §1–§8 保留最初的提案与取舍记录，**实际实现契约以文末「9. 已实现方案（2026-12-18）」和 `docs/05-webui-integration.md` §9 为准**。发布助手 Skill 已作为内置种子包 `seeds/agenthub-publisher/` 提供。
 > 目的：支撑“用户在 WebUI 里让 Agent 开发出配置包后，由专门的打包发布 Agent 校验并发布到 AgentHUB，必要时再生成 .apkg 加密分发版”的完整链路。
 > 相关：[docs/05-webui-integration.md](./05-webui-integration.md)、`../pi-web-0851/external-skills/apkg-pack/SKILL.md`（只读参考）、`../apkg-publisher/README.md`、`../apkg-publisher/publisher.go`。
 
@@ -239,3 +239,42 @@ PackageRelease {
 2. MCP server 第一版定位为 stdio（简单、pi-web 配置 MCP 命令）还是直接 HTTP（多用户、远程 sandbox 更自然）？建议先 stdio 验证流程，再补 HTTP。
 3. apkg 加密 release 是否只允许管理员/发布负责人触发，还是允许特定用户可以给自己的包生成？建议管理员/授权发布者，普通用户仅发布普通 Agents包。
 4. 是否把现有 `external-skills/apkg-pack` 保留在打包机独立使用，还是改造成 AgentHUB 发布 Agent 的可选子 Skill（需要用户决定后再复制/重写它，当前未改该文件）。
+
+
+---
+
+## 9. 已实现方案（2026-12-18）
+
+用户拍板后的实际落地与上文提案的差异：
+
+### 9.1 协议与入口
+
+- **直接做 HTTP MCP（不做 stdio）**：AgentHUB 在 `POST /mcp` 提供 Streamable HTTP（官方 `@modelcontextprotocol/sdk`，无状态、`enableJsonResponse: true`）。`GET/DELETE /mcp` 返回 405。实现位于 `src/mcp/server.ts`。
+- **鉴权**：`Authorization: Bearer ahub_...`（AgentHUB 个人访问令牌，用户在 WebUI「我的」里创建/撤销；只存 hash，按创建时角色授权）或 `Authorization: Bearer sk_...` / `X-Platform-API-Key` + `X-Auth-Provider: <providerId>`（平台 API Key，直接向对应身份平台 `/auth/me` 校验，30s 缓存）；`AGENTHUB_API_TOKEN` 仍可用于服务管理员。未认证 401 + `WWW-Authenticate: Bearer realm="agenthub"`，`data.providers` 列出可用身份平台。
+- **多身份平台**：见 `docs/05 §9.1`。`accounts` + `external_identities(provider_id, external_user_id)` 规范账号模型；显式多 provider 的 `trustedAdmins` 默认 false；支持同一账号绑定多个平台身份（`/api/v1/auth/link|unlink`）。一个 WebUI BFF 使用平台 Key exchange 时带 `X-Auth-Provider` 即可。
+
+### 9.2 上传：只走 `share_file` URL
+
+- MCP 工具**不接受 `zipBase64`、不接受服务端本地路径**。Agent 先调用 pi-web 内置 `share_file({path})`，拿到 `{ url: "<webui>/api/share/<token>" }`，把 `shareUrl` 传给 `agenthub_validate_bundle` / `agenthub_preview_publish`。
+- `src/mcp/share-fetch.ts`：只允许 `AGENTHUB_SHARE_ORIGINS` 列表中的 origin（默认空 = 禁用并返回 `503 share_origin_not_configured`）；路径必须严格匹配 `/api/share/<token>`；`redirect: "manual"` 绝不跟随；20s 超时 + 200MB 上限；错误不携带 URL/token；service 端不记录 share token。
+- pi-web 的 share 链接是有次数/时限的（默认 30 分钟/10 次），每次 validate/preview 都会消耗一次下载；Agent 流程应 preview 一次后复用结果。需要 pi-web 配置正确「对外访问地址」/`PI_WEB_PUBLIC_URL` 且 AgentHUB 可访问。
+
+### 9.3 两类 Agents 包与「加密后禁止导出明文」
+
+- 包类型 `plain`（普通明文 zip）或 `apkg`（加密 APKG 包），存于 `package_meta.package_type` 与 `package_versions.package_type`；同一包后续版本必须保持相同类型（`409 package_type_mismatch`）。
+- **明文 zip → APKG**：`preview` 带 `packageType=apkg` + `apkgOptions`；publish 时 AgentHUB 服务端调用完整版 `apkg-publisher pack`（`src/apkg/apkg.ts` `BinaryApkgBackend`）生成 `.apkg`。只用固定 argv 数组、`shell:false`、超时/输出限制、临时目录用完即删；明文 zip **不写入 `data/artifacts/`**，只存 `.apkg` 到 `data/apkg-artifacts/<sha256>.apkg`。
+- **直接上传 `.apkg`**：自动识别 APKG2 魔数，只解析明文 header（不加密、不解密、不需要打包二进制），保存密文与头部元数据；版本号锁定（`400 version_locked`），展示标题/简介/标签可覆盖。
+- **配置**：`AGENTHUB_APKG_BIN`（完整发布方版，非 runtime）、`AGENTHUB_APKG_RECIPIENT`（接收方公钥 JSON）、`AGENTHUB_APKG_CUSTOMER`（固定 buyer/水印）、`AGENTHUB_APKG_TOOL`（可选 `--apkg-tool`）、`AGENTHUB_APKG_TIMEOUT_MS`。AgentHUB 不运行 `seal`/`identity`/`open`，不读取私钥。
+- **禁止明文导出/预览**：对 APKG 版本，`files/*` 返回 `403 encrypted_package`；版本详情 `files: []`、`filesWithheld: true`；单包 `export` 与 MCP `agenthub_export_bundle` 返回 `.apkg`；多包导出只放 `.apkg` 不进 `.pi/**`。
+- **为什么不走 `apkg-publisher serve`**：用户要求把服务端二进制封装进 AgentHUB 流程、不要来回跳转；这里直接由 AgentHUB 以固定参数调用完整版二进制 `pack`，比在部署里额外常驻一个回环工作台更直接。`external-skills/apkg-pack` 仍可独立用于打包机人工场景，不再是 AgentHUB 流程必需。
+- 原来的「apkg release 独立表/接口 / `agenthub_create_apkg_release`」**不采用**：包类型本身就是发布契约，用户在 preview/publish 时选择 `packageType` 即可。
+
+### 9.4 MCP 工具（已实现）
+
+`agenthub_whoami`、`agenthub_search_packages`、`agenthub_list_categories`、`agenthub_get_package`、`agenthub_list_my_packages`、`agenthub_validate_bundle`、`agenthub_preview_publish`、`agenthub_publish_package`、`agenthub_update_package_meta`、`agenthub_export_bundle`。输入/输出字段见 `docs/05 §9.3`。
+
+### 9.5 仍未做
+
+- 内置 `agenthub-publisher` 发布助手种子包已提供（`seeds/agenthub-publisher/`，技能 `agenthub-publish`；工作流：`share_file` → `validate`/`preview` → 用户确认 → `publish`）。仍需部署侧在 pi-web 配置 HTTP MCP 与用户凭据注入。
+- WebUI 侧自动按当前用户注入 MCP 凭据/代理（需 pi-web 侧实现；`docs/05` 已给出契约）。
+- `apkg-publisher` 真实二进制经 AgentHUB 的端到端自动化测试（单元测试用可注入假 backend；真实二进制需在部署环境手工/集成验证）。

@@ -7,6 +7,7 @@ import { HubService, type HubServiceOptions } from "../services/hub.ts";
 import type { ImportFormat } from "../importer/types.ts";
 import type { RunEventRow } from "../storage/store.ts";
 import type { AuthUser } from "../auth/platform-auth.ts";
+import { handleMcpRequest } from "../mcp/server.ts";
 
 export interface HubServerOptions extends HubServiceOptions {
   port?: number;
@@ -100,8 +101,9 @@ function sendZip(
   status: number,
   payload: { filename: string; buffer: Buffer },
 ): void {
+  const isApkg = payload.filename.toLowerCase().endsWith(".apkg");
   res.writeHead(status, {
-    "Content-Type": "application/zip",
+    "Content-Type": isApkg ? "application/octet-stream" : "application/zip",
     "Content-Length": payload.buffer.length,
     "Content-Disposition": `attachment; filename="${payload.filename.replace(/["\\]/g, "_")}"`,
     "Cache-Control": "no-store",
@@ -222,26 +224,38 @@ function buildRoutes(): Route[] {
     const body = await readJson(req);
     const username = typeof body.username === "string" ? body.username.trim() : "";
     const password = typeof body.password === "string" ? body.password : "";
+    const query = new URL(req.url ?? "/", "http://localhost").searchParams;
+    const providerHeader = typeof req.headers["x-auth-provider"] === "string" ? req.headers["x-auth-provider"] : undefined;
+    const providerId =
+      (typeof body.provider === "string" && body.provider.trim()) ||
+      (providerHeader && providerHeader.trim()) ||
+      query.get("provider") ||
+      undefined;
     if (!username || !password) throw new ServiceError(400, "用户名和密码不能为空");
-    if (!allowLoginAttempt(`user:${ip}:${username.toLowerCase()}`)) {
+    if (!allowLoginAttempt(`user:${ip}:${providerId ?? "-"}:${username.toLowerCase()}`)) {
       throw new ServiceError(429, "登录尝试过于频繁，请稍后再试", { code: "rate_limited" });
     }
-    const result = await hub.loginWithPlatform(username, password);
+    const result = await hub.loginWithPlatform(username, password, providerId);
     res.setHeader("Set-Cookie", sessionCookieHeader(result.sid));
     sendJson(res, 200, { user: result.user, expiresAt: result.expiresAt });
   });
   add("POST", /^\/api\/v1\/auth\/exchange$/, async (req, res, _m, _a, hub) => {
+    const query = new URL(req.url ?? "/", "http://localhost").searchParams;
+    const body: Record<string, unknown> = await readJson(req).catch(() => ({}));
     let key = typeof req.headers["x-platform-api-key"] === "string" ? req.headers["x-platform-api-key"].trim() : "";
     if (!key) {
       const auth = req.headers.authorization ?? "";
       if (auth.startsWith("Bearer sk_")) key = auth.slice(7).trim();
     }
-    if (!key) {
-      const body: Record<string, unknown> = await readJson(req).catch(() => ({}));
-      if (typeof body.apiKey === "string") key = body.apiKey.trim();
-    }
+    if (!key && typeof body.apiKey === "string") key = body.apiKey.trim();
+    const providerHeader = typeof req.headers["x-auth-provider"] === "string" ? req.headers["x-auth-provider"] : undefined;
+    const providerId =
+      (typeof body.provider === "string" && body.provider.trim()) ||
+      (providerHeader && providerHeader.trim()) ||
+      query.get("provider") ||
+      undefined;
     if (!key) throw new ServiceError(400, "缺少平台 API Key");
-    const result = await hub.exchangePlatformApiKey(key);
+    const result = await hub.exchangePlatformApiKey(key, providerId);
     res.setHeader("Set-Cookie", sessionCookieHeader(result.sid));
     sendJson(res, 200, { user: result.user, expiresAt: result.expiresAt });
   });
@@ -253,6 +267,33 @@ function buildRoutes(): Route[] {
     hub.logoutSession(sid, user);
     res.setHeader("Set-Cookie", clearSessionCookieHeader());
     sendJson(res, 200, { ok: true });
+  });
+  add("GET", /^\/api\/v1\/auth\/identities$/, (_req, res, _m, _a, hub, user) => {
+    sendJson(res, 200, { identities: hub.listUserIdentities(user) });
+  });
+  add("POST", /^\/api\/v1\/auth\/link$/, async (req, res, _m, _a, hub, user) => {
+    const body = await readJson(req);
+    sendJson(res, 200, await hub.linkPlatformIdentity(user, body));
+  });
+  add("POST", /^\/api\/v1\/auth\/unlink$/, async (req, res, _m, _a, hub, user) => {
+    const body = await readJson(req);
+    const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
+    if (!providerId) throw new ServiceError(400, "缺少 providerId");
+    sendJson(res, 200, hub.unlinkUserIdentity(user, providerId));
+  });
+  add("GET", /^\/api\/v1\/auth\/tokens$/, (_req, res, _m, _a, hub, user) => {
+    sendJson(res, 200, { tokens: hub.listAccessTokens(user) });
+  });
+  add("POST", /^\/api\/v1\/auth\/tokens$/, async (req, res, _m, _a, hub, user) => {
+    const body = await readJson(req);
+    sendJson(res, 201, hub.createAccessToken(user, body));
+  });
+  add("DELETE", /^\/api\/v1\/auth\/tokens\/([^/]+)$/, (_req, res, match, _a, hub, user) => {
+    sendJson(res, 200, hub.revokeAccessToken(user, decodeSegment(match[1])));
+  });
+
+  add("GET", /^\/api\/v1\/capabilities$/, (_req, res, _m, _a, hub) => {
+    sendJson(res, 200, { apkg: hub.getApkgCapabilities() });
   });
 
   // ------------------------------------------------------------- imports
@@ -336,14 +377,46 @@ function buildRoutes(): Route[] {
     if (buffer.length === 0) throw new ServiceError(400, "上传内容为空");
     const query = new URL(req.url ?? "/", "http://localhost").searchParams;
     const filename = query.get("filename") ?? (typeof req.headers["x-filename"] === "string" ? req.headers["x-filename"] : undefined);
-    const result = await hub.previewPublishZip(buffer, { filename: filename ?? undefined, user });
+    const packageType = query.get("packageType") ?? undefined;
+    let apkgOptions: Record<string, unknown> | undefined;
+    const rawApkgOptions = query.get("apkgOptions");
+    if (rawApkgOptions) {
+      try {
+        const parsed = JSON.parse(rawApkgOptions);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+        apkgOptions = parsed as Record<string, unknown>;
+      } catch {
+        throw new ServiceError(400, "apkgOptions 必须是 JSON 对象");
+      }
+    } else if (
+      ["harden", "hardenPython", "pythonBytecode", "compilePython", "stripPythonDocstrings", "watermarkMd", "expiresAt", "maxImports"]
+        .some((key) => query.has(key))
+    ) {
+      const boolParam = (key: string): boolean => ["1", "true", "yes", "on"].includes((query.get(key) ?? "").toLowerCase());
+      apkgOptions = {
+        harden: boolParam("harden"),
+        hardenPython: boolParam("hardenPython"),
+        pythonBytecode: boolParam("pythonBytecode"),
+        compilePython: boolParam("compilePython"),
+        stripPythonDocstrings: boolParam("stripPythonDocstrings"),
+        watermarkMd: boolParam("watermarkMd"),
+        ...(query.get("expiresAt") ? { expiresAt: query.get("expiresAt") } : {}),
+        ...(query.get("maxImports") ? { maxImports: Number(query.get("maxImports")) } : {}),
+      };
+    }
+    const result = await hub.previewPublishZip(buffer, {
+      filename: filename ?? undefined,
+      user,
+      ...(packageType ? { packageType } : {}),
+      ...(apkgOptions ? { apkgOptions } : {}),
+    });
     sendJson(res, 201, result);
   });
   add("POST", /^\/api\/v1\/publish$/, async (req, res, _m, _a, hub, user) => {
     const body = await readJson(req);
     const importId = typeof body.importId === "string" ? body.importId.trim() : "";
     if (!importId) throw new ServiceError(400, "缺少 importId");
-    const result = hub.publishImport(importId, body, user);
+    const result = await hub.publishImport(importId, body, user);
     sendJson(res, 201, result);
   });
   add("GET", /^\/api\/v1\/search$/, searchHandler);
@@ -624,17 +697,24 @@ export async function startServer(options: HubServerOptions): Promise<RunningHub
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
       const pathname = url.pathname;
+      if (pathname === "/mcp" || pathname.startsWith("/mcp/")) {
+        await handleMcpRequest(req, res, { hub, apiToken });
+        return;
+      }
       if (!pathname.startsWith("/api/") && (req.method === "GET" || req.method === "HEAD")) {
         if (sendStatic(req, res, pathname)) return;
       }
       const cookieSid = parseCookie(req.headers.cookie, SESSION_COOKIE);
       const authHeader = req.headers.authorization ?? "";
-      const serviceAdmin = Boolean(apiToken) && authHeader === `Bearer ${apiToken}`;
+      const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      const serviceAdmin = Boolean(apiToken) && bearerToken === apiToken;
+      const bearerUser = !serviceAdmin && bearerToken ? hub.authenticateAccessToken(bearerToken) : null;
       const user: AuthUser | null = serviceAdmin
-        ? { id: -1, username: "service", email: null, role: "admin" }
-        : hub.authenticateSession(cookieSid);
+        ? hub.serviceAdminUser()
+        : bearerUser ?? hub.authenticateSession(cookieSid);
       const isAuthEndpoint = pathname.startsWith("/api/v1/auth/");
-      if (pathname !== "/health" && pathname.startsWith("/api/") && apiToken && !isAuthEndpoint) {
+      const isPublicEndpoint = pathname === "/api/v1/capabilities";
+      if (pathname !== "/health" && pathname.startsWith("/api/") && apiToken && !isAuthEndpoint && !isPublicEndpoint) {
         if (!serviceAdmin && !user) {
           sendJson(res, 401, { error: "unauthorized", code: "unauthorized" });
           return;

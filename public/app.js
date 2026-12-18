@@ -1,6 +1,17 @@
 const state = {
   user: null,
-  authConfig: { authDisabled: false, platformConfigured: false, registerMode: "off", platformPublicUrl: "" },
+  authConfig: { authDisabled: false, platformConfigured: false, registerMode: "off", platformPublicUrl: "", providers: [] },
+  capabilities: { apkg: { available: false, error: "尚未加载" } },
+  publishOptions: {
+    packageType: "plain",
+    harden: false,
+    pythonBytecode: false,
+    compilePython: false,
+    stripPythonDocstrings: false,
+    watermarkMd: false,
+    expiresAt: "",
+    maxImports: "",
+  },
   categories: [],
   route: { path: "/", parts: [], params: new URLSearchParams() },
   publishPreview: null,
@@ -98,7 +109,7 @@ async function copyText(text, message = "已复制") {
   }
 }
 
-async function downloadPackage(name, version) {
+async function downloadPackage(name, version, packageType = "plain") {
   const response = await fetch(
     `/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/export`,
     { credentials: "same-origin" },
@@ -116,7 +127,7 @@ async function downloadPackage(name, version) {
   const blob = await response.blob();
   const disposition = response.headers.get("content-disposition") || "";
   const match = /filename="?([^";]+)"?/.exec(disposition);
-  const filename = match ? match[1] : `${name}-${version}.zip`;
+  const filename = match ? match[1] : `${name}-${version}${packageType === "apkg" ? ".apkg" : ".zip"}`;
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
@@ -286,12 +297,14 @@ function renderAuthArea() {
 }
 
 async function loadAuth() {
-  const [me, config] = await Promise.all([
+  const [me, config, capabilities] = await Promise.all([
     api("/api/v1/auth/me").catch(() => ({ authenticated: false, user: null })),
     api("/api/v1/auth/config").catch(() => state.authConfig),
+    api("/api/v1/capabilities").catch(() => state.capabilities),
   ]);
   state.user = me?.user || null;
   state.authConfig = config || state.authConfig;
+  if (capabilities?.apkg) state.capabilities = capabilities;
   renderAuthArea();
   renderHeaderNav();
 }
@@ -630,8 +643,9 @@ async function renderDetail(name, params) {
   const detail = await api(
     `/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(selectedVersion.version)}`,
   );
+  const isEncrypted = selectedVersion.packageType === "apkg";
   let readme = "";
-  for (const candidate of ["readme.md", "AGENTS.md"]) {
+  for (const candidate of isEncrypted ? [] : ["readme.md", "AGENTS.md"]) {
     try {
       const file = await api(
         `/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(selectedVersion.version)}/files/${candidate}`,
@@ -647,7 +661,7 @@ async function renderDetail(name, params) {
   const isOwner = Boolean(pkg.isOwner || state.user?.role === "admin");
   const skills = pkg.skills || [];
   const prompts = pkg.prompts || [];
-  const files = detail.files || [];
+  const files = isEncrypted ? [] : detail.files || [];
   const validation = detail.validation;
 
   view.innerHTML = `
@@ -667,6 +681,7 @@ async function renderDetail(name, params) {
                 <div class="detail-meta-row">
                   <span class="category-badge">${esc(pkg.categoryName || "效率通用")}</span>
                   <span class="tag">v${esc(selectedVersion.version)}</span>
+                  ${isEncrypted ? `<span class="tag">🔒 加密 APKG</span>` : `<span class="tag">明文 ZIP</span>`}
                   <span class="muted small">由 ${esc(ownerLabel(pkg))} 分享 · ${formatDate(pkg.updatedAt)} 更新</span>
                 </div>
                 <p class="detail-desc">${esc(pkg.description || "")}</p>
@@ -679,7 +694,7 @@ async function renderDetail(name, params) {
               </div>
             </div>
             <div class="detail-actions">
-              <button id="btn-download" class="btn btn-primary btn-lg" type="button">下载配置包 zip</button>
+              <button id="btn-download" class="btn btn-primary btn-lg" type="button">${isEncrypted ? "下载加密包 .apkg" : "下载配置包 zip"}</button>
               <button id="btn-install" class="btn btn-lg" type="button">一键安装指引</button>
               <button id="btn-like" class="btn btn-lg${pkg.liked ? " btn-soft" : ""}" type="button">${pkg.liked ? "♥ 已喜欢" : "♡ 喜欢"} · ${Number(pkg.likes || 0)}</button>
               <button id="btn-share" class="btn btn-ghost btn-lg" type="button">复制分享链接</button>
@@ -701,7 +716,16 @@ async function renderDetail(name, params) {
             ${prompts.length ? `<div style="margin-top:16px"><div class="muted small" style="margin-bottom:6px">推荐提示</div><div class="prompt-list">${prompts.map((prompt) => `<button class="prompt-item" type="button" data-prompt="${esc(prompt)}">“${esc(prompt)}”</button>`).join("")}</div></div>` : ""}
           </section>
 
-          <section class="panel">
+          ${isEncrypted ? `<section class="panel">
+            <div class="panel-head"><h2 class="panel-title">加密包内容</h2><span class="tag">🔒 APKG</span></div>
+            <div class="issue info">这是加密 APKG 配置包：AgentHUB 只保存密文信封与明文头元数据，不保存、不预览、不导出明文包内容。下载得到的是 <code>.apkg</code> 文件，由 pi-web 在导入时校验许可有效期/次数并解密。</div>
+            ${detail.apkg ? `<div class="info-list" style="margin-top:12px">
+              <div class="info-row"><span>打包方式</span><span>${detail.apkg.mode === "uploaded" ? "上传加密包" : "服务端加密打包"}</span></div>
+              <div class="info-row"><span>接收方指纹</span><span><code>${esc(detail.apkg.recipient || detail.apkg.header?.recipient || "-")}</code></span></div>
+              <div class="info-row"><span>许可</span><span>${detail.apkg.license?.expiresAt ? `有效期至 ${esc(String(detail.apkg.license.expiresAt).slice(0, 10))}` : "无有效期限制"}${detail.apkg.license?.maxImports ? ` · 最多导入 ${esc(detail.apkg.license.maxImports)} 次` : ""}</span></div>
+              <div class="info-row"><span>文件大小</span><span>${esc(detail.apkg.bytes || "-")} 字节</span></div>
+            </div>` : ""}
+          </section>` : `<section class="panel">
             <div class="panel-head"><h2 class="panel-title">文件清单</h2><span class="muted small">${files.length} 个文件</span></div>
             <div class="file-list">
               ${files
@@ -716,7 +740,7 @@ async function renderDetail(name, params) {
                 .join("")}
               ${files.length > 60 ? `<div class="muted small">仅展示前 60 个文件，完整文件请下载 zip 查看。</div>` : ""}
             </div>
-          </section>
+          </section>`}
 
           ${validation && !validation.ok ? `<section class="panel"><h2 class="panel-title">校验问题</h2><div class="issue-list">${validation.issues.filter((i) => i.severity === "error").map((issue) => `<div class="issue error"><b>${esc(issue.code)}</b> ${esc(issue.message)}</div>`).join("")}</div></section>` : ""}
         </div>
@@ -725,12 +749,12 @@ async function renderDetail(name, params) {
           <div class="side-card">
             <h3>安装使用</h3>
             <ol class="install-steps">
-              <li>点击「下载配置包 zip」保存文件。</li>
-              <li>打开 pi-web → 设置 → Agents 管理 → 上传模板。</li>
-              <li>在项目菜单「套用配置模板…」或新建项目时选择它。</li>
+              ${isEncrypted
+                ? `<li>点击「下载加密包 .apkg」保存文件（仅密文包，不提供明文导出）。</li><li>打开 pi-web → 设置 → Agents 管理 → 上传模板，选择 .apkg 文件。</li><li>在项目菜单「套用配置模板…」或新建项目时选择它；导入受许可约束。</li>`
+                : `<li>点击「下载配置包 zip」保存文件。</li><li>打开 pi-web → 设置 → Agents 管理 → 上传模板。</li><li>在项目菜单「套用配置模板…」或新建项目时选择它。</li>`}
             </ol>
             <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
-              <button class="btn btn-primary btn-sm" id="side-download" type="button">下载 zip</button>
+              <button class="btn btn-primary btn-sm" id="side-download" type="button">${isEncrypted ? "下载 .apkg" : "下载 zip"}</button>
               <button class="btn btn-sm" id="side-install" type="button">安装指引</button>
             </div>
           </div>
@@ -740,6 +764,7 @@ async function renderDetail(name, params) {
               <div class="info-row"><span>作者</span><span>${esc(ownerLabel(pkg))}${pkg.official ? " · 官方" : ""}</span></div>
               <div class="info-row"><span>分类</span><span>${esc(pkg.categoryName || "效率通用")}</span></div>
               <div class="info-row"><span>包名</span><span><code>${esc(pkg.name)}</code></span></div>
+              <div class="info-row"><span>包类型</span><span>${isEncrypted ? "🔒 加密 APKG" : "明文 ZIP"}</span></div>
               <div class="info-row"><span>最新版本</span><span>${esc(latest?.version || "-")}</span></div>
               <div class="info-row"><span>更新时间</span><span>${formatDate(pkg.updatedAt)}</span></div>
               ${pkg.source?.uri ? `<div class="info-row"><span>来源</span><span>${esc(pkg.source.uri)}</span></div>` : ""}
@@ -769,8 +794,8 @@ async function renderDetail(name, params) {
 
   const doDownload = async () => {
     try {
-      await downloadPackage(name, selectedVersion.version);
-      toast("已开始下载配置包");
+      await downloadPackage(name, selectedVersion.version, selectedVersion.packageType);
+      toast(isEncrypted ? "已开始下载加密包 .apkg" : "已开始下载配置包");
       await renderDetail(name, params);
     } catch (error) {
       showError(error);
@@ -793,12 +818,12 @@ async function renderDetail(name, params) {
         <ol class="install-steps">${(result.steps || []).map((step) => `<li>${esc(step)}</li>`).join("")}</ol>
         <div class="modal-actions">
           <button class="btn" data-close type="button">关闭</button>
-          <button class="btn btn-primary" id="modal-download" type="button">下载 zip</button>
+          <button class="btn btn-primary" id="modal-download" type="button">${isEncrypted ? "下载 .apkg" : "下载 zip"}</button>
         </div>
       `);
       $("#modal-download")?.addEventListener("click", async () => {
         closeModal();
-        await downloadPackage(name, selectedVersion.version);
+        await downloadPackage(name, selectedVersion.version, selectedVersion.packageType);
         await renderDetail(name, params);
       });
       await renderDetail(name, params);
@@ -866,17 +891,42 @@ async function renderPublish(params) {
   view.innerHTML = `
     <div class="page-wrap">
       <div class="page-head">
-        <div><h1>发布 Agent 配置包</h1><p>上传一个配置包 zip（含 .pi/bundle.json 及 .pi/ 内容），校验通过后即可发布分享。</p></div>
+        <div><h1>发布 Agent 配置包</h1><p>上传配置包 zip 或 .apkg（含 .pi/bundle.json 及 .pi/ 内容），校验通过后即可发布分享。普通明文包与加密 APKG 包是两种固定类型。</p></div>
       </div>
       <div class="publish-layout">
         <div>
           <div class="panel">
+            <div class="publish-type-row">
+              <label class="type-option${state.publishOptions.packageType === "plain" ? " selected" : ""}">
+                <input type="radio" name="publish-type" value="plain" ${state.publishOptions.packageType === "plain" ? "checked" : ""} />
+                <div><b>普通明文压缩包</b><span>发布后提供 .zip 下载，可公开分享与导出明文</span></div>
+              </label>
+              <label class="type-option${state.publishOptions.packageType === "apkg" ? " selected" : ""}">
+                <input type="radio" name="publish-type" value="apkg" ${state.publishOptions.packageType === "apkg" ? "checked" : ""} />
+                <div><b>🔒 加密 APKG 包</b><span>由 AgentHUB 服务端加密为 .apkg，或直接上传 .apkg；发布后禁止导出明文包</span></div>
+              </label>
+            </div>
+            <div id="apkg-options" class="apkg-options ${state.publishOptions.packageType === "apkg" ? "" : "hidden"}">
+              <div class="apkg-options-title">加密 / 硬化选项（上传明文 zip 时由服务端 apkg-publisher 打包；直接上传 .apkg 时忽略）</div>
+              <div class="apkg-capability">${state.capabilities?.apkg?.available
+                ? `服务端加密打包已就绪 · 接收方指纹 ${esc(state.capabilities.apkg.recipientId || "-")}${state.capabilities.apkg.customer ? ` · 客户标识 ${esc(state.capabilities.apkg.customer)}` : " · 未配置水印客户标识"}`
+                : `服务端加密打包未启用：${esc(state.capabilities?.apkg?.error || "需要配置 apkg-publisher")}（仍可上传已生成的 .apkg）`}</div>
+              <div class="apkg-option-grid">
+                <label><input type="checkbox" data-apkg-opt="harden" ${state.publishOptions.harden ? "checked" : ""} /> 硬化 JS/Python（harden）</label>
+                <label><input type="checkbox" data-apkg-opt="pythonBytecode" ${state.publishOptions.pythonBytecode ? "checked" : ""} /> Python 字节码（CPython 3.11）</label>
+                <label><input type="checkbox" data-apkg-opt="compilePython" ${state.publishOptions.compilePython ? "checked" : ""} /> Python 原生编译（与字节码互斥）</label>
+                <label><input type="checkbox" data-apkg-opt="stripPythonDocstrings" ${state.publishOptions.stripPythonDocstrings ? "checked" : ""} /> 去掉 docstring（需原生编译）</label>
+                <label><input type="checkbox" data-apkg-opt="watermarkMd" ${state.publishOptions.watermarkMd ? "checked" : ""} ${state.capabilities?.apkg?.watermarkAvailable ? "" : "disabled"} /> Markdown 零宽水印（需客户标识）</label>
+                <label>有效期 <input type="date" data-apkg-opt="expiresAt" value="${esc(state.publishOptions.expiresAt)}" /></label>
+                <label>最大导入次数 <input type="number" min="0" max="1000000" data-apkg-opt="maxImports" value="${esc(state.publishOptions.maxImports)}" placeholder="0 = 不限" /></label>
+              </div>
+            </div>
             <div class="upload-zone" id="upload-zone">
               <div class="up-icon">⬆️</div>
-              <h3>${preview ? "重新上传配置包" : "拖拽 zip 到此处，或点击选择文件"}</h3>
-              <p>支持 Claude Code Plugin / Agent Skills / AGENTS.md / MCP / APM / canonical bundle zip，最大 200MB</p>
-              <input id="publish-file" type="file" accept=".zip,application/zip" />
-              <button id="choose-file" class="btn btn-primary" type="button">${preview ? "选择新文件" : "选择 zip 文件"}</button>
+              <h3>${preview ? "重新上传配置包" : "拖拽 zip / .apkg 到此处，或点击选择文件"}</h3>
+              <p>支持 .zip（Claude Code Plugin / Agent Skills / AGENTS.md / MCP / APM / canonical bundle）与已加密 .apkg，最大 200MB</p>
+              <input id="publish-file" type="file" accept=".zip,.apkg,application/zip,application/octet-stream" />
+              <button id="choose-file" class="btn btn-primary" type="button">${preview ? "选择新文件" : "选择文件"}</button>
               <span id="upload-status" class="muted small"></span>
             </div>
             <div id="publish-preview" class="preview-result">${preview ? renderPreviewHtml(preview) : ""}</div>
@@ -920,13 +970,31 @@ async function renderPublish(params) {
     const file = fileInput.files?.[0];
     if (file) void uploadPublishFile(file);
   });
+  $$('input[name="publish-type"]', view).forEach((radio) =>
+    radio.addEventListener("change", () => {
+      state.publishOptions.packageType = radio.value;
+      $$(".type-option", view).forEach((label) => label.classList.toggle("selected", label.querySelector("input")?.checked));
+      $("#apkg-options")?.classList.toggle("hidden", radio.value !== "apkg");
+    }),
+  );
+  $$("[data-apkg-opt]", view).forEach((input) =>
+    input.addEventListener("change", () => {
+      const key = input.dataset.apkgOpt;
+      state.publishOptions[key] = input.type === "checkbox" ? input.checked : input.value;
+    }),
+  );
   if (preview) bindPreviewForm(preview);
 }
 
 async function uploadPublishFile(file) {
-  if (!file.name.toLowerCase().endsWith(".zip")) {
-    toast("请选择 .zip 格式的配置包", true);
+  const lower = file.name.toLowerCase();
+  const isApkgFile = lower.endsWith(".apkg");
+  if (!lower.endsWith(".zip") && !isApkgFile) {
+    toast("请选择 .zip 或 .apkg 格式的配置包", true);
     return;
+  }
+  if (isApkgFile) {
+    state.publishOptions.packageType = "apkg";
   }
   if (!state.user) {
     navigate("#/login?next=%2Fpublish");
@@ -935,9 +1003,20 @@ async function uploadPublishFile(file) {
   const status = $("#upload-status");
   if (status) status.innerHTML = `<span class="spinner"></span> 上传并校验中…`;
   try {
-    const payload = await api(`/api/v1/publish/preview?filename=${encodeURIComponent(file.name)}`, {
+    const params = new URLSearchParams({ filename: file.name });
+    params.set("packageType", isApkgFile ? "apkg" : state.publishOptions.packageType);
+    if (!isApkgFile && state.publishOptions.packageType === "apkg") {
+      for (const key of ["harden", "pythonBytecode", "compilePython", "stripPythonDocstrings", "watermarkMd"]) {
+        if (state.publishOptions[key]) params.set(key, "true");
+      }
+      if (state.publishOptions.expiresAt) params.set("expiresAt", state.publishOptions.expiresAt);
+      if (state.publishOptions.maxImports !== "" && state.publishOptions.maxImports !== null) {
+        params.set("maxImports", String(state.publishOptions.maxImports));
+      }
+    }
+    const payload = await api(`/api/v1/publish/preview?${params.toString()}`, {
       method: "POST",
-      headers: { "Content-Type": "application/zip" },
+      headers: { "Content-Type": isApkgFile ? "application/octet-stream" : file.type || "application/zip" },
       body: file,
     });
     state.publishPreview = payload;
@@ -963,10 +1042,23 @@ function renderIssuesHtml(validation) {
 }
 
 function renderPreviewHtml(preview) {
+  const isApkg = preview.packageType === "apkg";
+  const apkgInfo = preview.apkg || null;
+  const uploadedApkg = apkgInfo && apkgInfo.mode === "uploaded";
+  const optionsSummary = apkgInfo?.mode === "pack-on-publish"
+    ? Object.entries(apkgInfo.options || {})
+        .filter(([, value]) => value === true || (typeof value === "string" && value) || (typeof value === "number" && value > 0))
+        .map(([key, value]) => `${key}=${value}`)
+        .join("，") || "默认选项"
+    : "";
   return `
     <hr style="border:none;border-top:1px solid var(--border);margin:18px 0" />
-    <div class="panel-head"><h2 class="panel-title">发布预览</h2><span class="badge ${preview.validation?.ok ? "published" : "deprecated"}">${preview.validation?.ok ? "校验通过" : "需要修正"}</span></div>
+    <div class="panel-head"><h2 class="panel-title">发布预览</h2><span class="badge ${preview.validation?.ok ? "published" : "deprecated"}">${preview.validation?.ok ? "校验通过" : "需要修正"}</span><span class="tag">${isApkg ? "🔒 加密 APKG" : "明文 ZIP"}</span></div>
     ${renderIssuesHtml(preview.validation)}
+    ${isApkg ? `<div class="issue info">${uploadedApkg
+      ? `已识别为加密 .apkg 上传：将在 AgentHUB 保存密文包与明文头元数据（接收方 ${esc(apkgInfo.recipient || "-")}，许可 ${apkgInfo.license?.expiresAt ? `有效期至 ${esc(String(apkgInfo.license.expiresAt).slice(0, 10))}` : "无有效期限制"}${apkgInfo.license?.maxImports ? ` · 最多导入 ${esc(apkgInfo.license.maxImports)} 次` : ""}）。发布后只提供 .apkg 下载，<b>不提供明文导出</b>；版本号已写入包体，不能在此修改。`
+      : `将使用 AgentHUB 服务端 apkg-publisher 打包为加密 .apkg（${esc(optionsSummary)}）。发布后只保存和提供 .apkg 密文包，<b>不保存明文包、不提供明文导出</b>。`}</div>` : ""}
+    ${preview.typeConflict ? `<div class="issue error">该配置包已按「${preview.typeConflict.existingType === "apkg" ? "加密 APKG" : "明文 ZIP"}」类型发布，新版本必须保持相同类型；当前选择的类型是「${preview.typeConflict.requestedType === "apkg" ? "加密 APKG" : "明文 ZIP"}」。</div>` : ""}
     ${preview.existingPackage ? `<div class="issue warning">已存在同名配置包 <b>${esc(preview.existingPackage.name)}</b>（作者：${esc(preview.existingPackage.ownerUsername)}${preview.existingPackage.official ? " · 官方" : ""}）。${preview.existingPackage.canPublishNewVersion ? "你是作者，可在更新 version 后发布新版本。" : "你不能使用该名称，请修改 .pi/bundle.json 的 name 后重新上传。"}</div>` : ""}
     <form id="publish-form" class="form-grid" style="margin-top:14px">
       <div class="form-grid two">
@@ -982,7 +1074,7 @@ function renderPreviewHtml(preview) {
       </div>
       <div class="form-grid two">
         <div class="field-wrap"><label>标题</label><input name="title" type="text" required maxlength="200" value="${esc(preview.draft?.title || "")}" /></div>
-        <div class="field-wrap"><label>版本号</label><input name="version" type="text" required value="${esc(preview.draft?.version || "1.0.0")}" /><span class="field-hint">更新已有 Agent 时请提高版本号</span></div>
+        <div class="field-wrap"><label>版本号</label><input name="version" type="text" required ${uploadedApkg ? "readonly" : ""} value="${esc(preview.draft?.version || "1.0.0")}" /><span class="field-hint">${uploadedApkg ? "版本号已写入加密包体，不能修改" : "更新已有 Agent 时请提高版本号"}</span></div>
       </div>
       <div class="field-wrap"><label>简介</label><textarea name="description" rows="4" maxlength="5000">${esc(preview.draft?.description || "")}</textarea></div>
       <div class="field-wrap"><label>标签（逗号分隔）</label><input name="tags" type="text" value="${esc((preview.draft?.tags || []).join(", "))}" /></div>
@@ -1021,6 +1113,7 @@ function bindPreviewForm(preview) {
         method: "POST",
         body: {
           importId: preview.import.id,
+          packageType: preview.packageType || "plain",
           title: data.get("title"),
           description: data.get("description"),
           tags: data.get("tags"),
@@ -1050,30 +1143,50 @@ async function renderLogin(params) {
     return;
   }
   const cfg = state.authConfig;
-  const registerLink =
-    cfg.platformPublicUrl && cfg.registerMode && cfg.registerMode !== "off"
-      ? `<a href="${esc(cfg.platformPublicUrl)}" target="_blank" rel="noopener noreferrer">前往 Agent 平台注册账号</a>`
-      : "";
+  const providers = Array.isArray(cfg.providers) && cfg.providers.length
+    ? cfg.providers
+    : cfg.platformConfigured
+      ? [{ id: cfg.defaultProviderId || "default", label: "Agent 平台", publicUrl: cfg.platformPublicUrl, registerMode: cfg.registerMode }]
+      : [];
+  const providerSelect = providers.length > 1
+    ? `<div class="field-wrap"><label>身份平台</label><select name="provider" id="login-provider">${providers
+        .map((provider) => `<option value="${esc(provider.id)}">${esc(provider.label || provider.id)}</option>`)
+        .join("")}</select><span class="field-hint">不同 WebUI 服务器可能接入不同的独立身份平台，请选择你的账号所在平台</span></div>`
+    : "";
   view.innerHTML = `
     <div class="auth-card">
       <img class="auth-logo" src="/logo-mark.png" alt="AgentHUB" width="256" height="256" />
       <h1>登录 AgentHUB</h1>
-      <p>使用 Agent 平台账号登录，统一身份认证</p>
+      <p>使用独立的 Agent 身份平台账号登录，统一身份认证</p>
       ${
         cfg.authDisabled
           ? `<div class="form-success">当前为本地开发模式（AGENTHUB_AUTH_DISABLED），已自动以本地管理员身份使用，无需登录。</div><div class="modal-actions"><a class="btn btn-primary" href="#/">返回首页</a></div>`
           : `<form id="login-form" class="form-grid">
-              <div class="field-wrap"><label>用户名</label><input name="username" type="text" required autocomplete="username" placeholder="Agent 平台用户名" /></div>
-              <div class="field-wrap"><label>密码</label><input name="password" type="password" required autocomplete="current-password" placeholder="Agent 平台密码" /></div>
+              ${providerSelect}
+              <div class="field-wrap"><label>用户名</label><input name="username" type="text" required autocomplete="username" placeholder="身份平台用户名" /></div>
+              <div class="field-wrap"><label>密码</label><input name="password" type="password" required autocomplete="current-password" placeholder="身份平台密码" /></div>
               <div id="login-error" class="form-error hidden"></div>
               <button class="btn btn-primary btn-lg" type="submit" style="width:100%">登录</button>
             </form>`
       }
-      <div class="auth-note">
-        AgentHUB 使用 Agent 平台账号认证，不保存你的密码。${registerLink ? `<br/>还没有账号？${registerLink}` : ""}
-        ${cfg.platformConfigured === false && !cfg.authDisabled ? `<br/><span style="color:var(--red)">当前未配置平台认证服务，请联系管理员。</span>` : ""}
-      </div>
+      <div id="login-help" class="auth-note"></div>
     </div>`;
+  const updateHelp = () => {
+    const help = $("#login-help");
+    if (!help) return;
+    const select = $("#login-provider");
+    const selected = providers.find((provider) => provider.id === (select?.value || providers[0]?.id)) || providers[0];
+    const registerLink =
+      selected?.publicUrl && selected?.registerMode && selected.registerMode !== "off"
+        ? `<a href="${esc(selected.publicUrl)}" target="_blank" rel="noopener noreferrer">前往 ${esc(selected.label || "身份平台")} 注册账号</a>`
+        : "";
+    help.innerHTML = `AgentHUB 使用身份平台账号认证，不保存你的密码。${registerLink ? `<br/>还没有账号？${registerLink}` : ""}
+      ${selected && selected.configured === false && !cfg.authDisabled ? `<br/><span style="color:var(--red)">当前身份平台认证服务未配置，请联系管理员。</span>` : ""}
+      ${!providers.length && !cfg.authDisabled && cfg.platformConfigured === false ? `<br/><span style="color:var(--red)">当前未配置平台认证服务，请联系管理员。</span>` : ""}
+      <br/><span class="muted small">已有 AgentHUB 账号？登录后可在「我的」里绑定其他独立身份平台，统一管理你发布的 Agents 包。</span>`;
+  };
+  updateHelp();
+  $("#login-provider")?.addEventListener("change", updateHelp);
   const form = $("#login-form");
   if (!form) return;
   form.addEventListener("submit", async (event) => {
@@ -1084,9 +1197,14 @@ async function renderLogin(params) {
     box.classList.add("hidden");
     button.disabled = true;
     try {
+      const providersSelected = $("#login-provider")?.value;
       await api("/api/v1/auth/login", {
         method: "POST",
-        body: { username: data.get("username"), password: data.get("password") },
+        body: {
+          username: data.get("username"),
+          password: data.get("password"),
+          ...(providersSelected ? { provider: providersSelected } : {}),
+        },
       });
       await loadAuth();
       toast("登录成功");
@@ -1114,10 +1232,16 @@ async function renderMe(params) {
     return;
   }
   const tab = params.get("tab") === "likes" ? "likes" : "published";
-  const [mine, likes] = await Promise.all([
+  const [mine, likes, identityPayload, tokenPayload] = await Promise.all([
     api("/api/v1/me/packages").then((p) => p.packages || []).catch(() => []),
     api("/api/v1/me/likes").then((p) => p.packages || []).catch(() => []),
+    api("/api/v1/auth/identities").then((p) => p.identities || []).catch(() => []),
+    api("/api/v1/auth/tokens").then((p) => p.tokens || []).catch(() => []),
   ]);
+  const identities = identityPayload;
+  const tokens = tokenPayload;
+  const providers = Array.isArray(state.authConfig.providers) ? state.authConfig.providers : [];
+  const canManageIdentity = Number(state.user.id) > 0;
   const items = tab === "likes" ? likes : mine;
   const totals = mine.reduce(
     (acc, pkg) => {
@@ -1128,10 +1252,16 @@ async function renderMe(params) {
     },
     { downloads: 0, installs: 0, likes: 0 },
   );
+  const providerLabel = (id) => providers.find((provider) => provider.id === id)?.label || id || "-";
+  const providerOptions = providers.length
+    ? `<div class="field-wrap"><label>身份平台</label><select name="providerId">${providers
+        .map((provider) => `<option value="${esc(provider.id)}">${esc(provider.label || provider.id)}</option>`)
+        .join("")}</select></div>`
+    : "";
   view.innerHTML = `
     <div class="page-wrap">
       <div class="page-head">
-        <div><h1>个人中心</h1><p>${esc(state.user.username)} · ${state.user.role === "admin" ? "平台管理员" : "Agent 平台用户"}</p></div>
+        <div><h1>个人中心</h1><p>${esc(state.user.username)} · ${state.user.role === "admin" ? "AgentHUB 管理员" : "AgentHUB 用户"}${state.user.providerId ? ` · 当前身份来源 ${esc(providerLabel(state.user.providerId))}` : ""}</p></div>
         <a class="btn btn-primary" href="#/publish">+ 发布新 Agent</a>
       </div>
       <div class="stat-cards">
@@ -1144,7 +1274,144 @@ async function renderMe(params) {
         <a class="me-tab${tab === "likes" ? " active" : ""}" href="#/me?tab=likes">我的收藏（${likes.length}）</a>
       </div>
       <div class="grid card-grid">${renderCardGrid(items, tab === "likes" ? "还没有收藏喜欢的 Agent" : "你还没有发布过 Agent，去分享第一个吧")}</div>
+
+      <div class="me-tools-grid">
+        <section class="panel">
+          <div class="panel-head"><h2 class="panel-title">绑定的身份平台</h2><span class="muted small">${identities.length} 个</span></div>
+          <p class="muted small">不同服务器上的 WebUI 可能连接不同的独立身份平台。把多个平台账号绑定到同一个 AgentHUB 账号后，无论从哪个平台登录，都会管理同一批 Agents 包、收藏和令牌。</p>
+          <div class="identity-list">
+            ${identities.length
+              ? identities
+                  .map(
+                    (identity) => `<div class="identity-row">
+                      <div><b>${esc(providerLabel(identity.providerId))}</b> <code>${esc(identity.providerId)}</code><br/><span class="muted small">${esc(identity.username)}${identity.email ? ` · ${esc(identity.email)}` : ""} · 平台角色 ${esc(identity.providerRole || "user")}</span></div>
+                      ${identities.length > 1 ? `<button class="btn btn-ghost btn-sm" type="button" data-unlink="${esc(identity.providerId)}">解绑</button>` : `<span class="muted small">主身份（至少保留一个）</span>`}
+                    </div>`,
+                  )
+                  .join("")
+              : `<span class="muted small">暂无绑定记录</span>`}
+          </div>
+          ${canManageIdentity
+            ? `<form id="link-identity-form" class="form-grid" style="margin-top:14px">
+                ${providerOptions || `<div class="issue warning">当前未配置可绑定的身份平台。</div>`}
+                <div class="form-grid two">
+                  <div class="field-wrap"><label>平台用户名</label><input name="username" type="text" autocomplete="username" placeholder="要绑定的平台用户名" /></div>
+                  <div class="field-wrap"><label>平台密码</label><input name="password" type="password" autocomplete="current-password" placeholder="平台密码（或改用 API Key）" /></div>
+                </div>
+                <div class="field-wrap"><label>平台 API Key（可选，替代用户名密码）</label><input name="apiKey" type="password" autocomplete="off" placeholder="sk_..." /></div>
+                <div id="link-error" class="form-error hidden"></div>
+                <div><button class="btn btn-primary" type="submit" ${providers.length ? "" : "disabled"}>绑定到当前账号</button></div>
+              </form>`
+            : `<div class="issue info">当前为本地/服务身份，不支持绑定平台账号。</div>`}
+        </section>
+
+        <section class="panel">
+          <div class="panel-head"><h2 class="panel-title">MCP 访问令牌</h2><span class="muted small">${tokens.length} 个</span></div>
+          <p class="muted small">发布 Agent 通过 HTTP MCP 调用 AgentHUB 时，在 pi-web 的 MCP 配置里使用：<br/><code>${esc(location.origin)}/mcp</code> + 请求头 <code>Authorization: Bearer ahub_...</code>。也可以使用身份平台 API Key（<code>sk_...</code>）加 <code>X-Auth-Provider: &lt;providerId&gt;</code>。令牌按创建时的角色授权，只保存哈希，请勿放入共享配置包。</p>
+          ${canManageIdentity
+            ? `<form id="token-form" class="form-grid">
+                <div class="form-grid two">
+                  <div class="field-wrap"><label>令牌名称</label><input name="name" type="text" maxlength="80" placeholder="例如：发布 Agent" /></div>
+                  <div class="field-wrap"><label>有效期（天，可空）</label><input name="expiresInDays" type="number" min="1" max="3650" placeholder="不过期" /></div>
+                </div>
+                <div id="token-error" class="form-error hidden"></div>
+                <div><button class="btn btn-primary" type="submit">创建访问令牌</button></div>
+              </form>
+              <div id="token-result" style="margin-top:12px"></div>`
+            : `<div class="issue info">当前为本地/服务身份，不支持创建访问令牌。</div>`}
+          <div class="token-list" style="margin-top:12px">
+            ${tokens.length
+              ? tokens
+                  .map(
+                    (token) => `<div class="identity-row">
+                      <div><b>${esc(token.name)}</b> <code>${esc(token.prefix)}…</code><br/><span class="muted small">角色 ${esc(token.role)} · 创建 ${formatDate(token.createdAt)}${token.expiresAt ? ` · 过期 ${formatDate(token.expiresAt)}` : " · 不过期"}${token.lastUsedAt ? ` · 最近使用 ${formatDate(token.lastUsedAt)}` : ""}</span></div>
+                      <button class="btn btn-ghost btn-sm" type="button" data-revoke-token="${esc(token.id)}">撤销</button>
+                    </div>`,
+                  )
+                  .join("")
+              : `<span class="muted small">还没有 MCP 访问令牌</span>`}
+          </div>
+        </section>
+      </div>
     </div>`;
+
+  $$("[data-unlink]", view).forEach((button) =>
+    button.addEventListener("click", async () => {
+      try {
+        await api("/api/v1/auth/unlink", { method: "POST", body: { providerId: button.dataset.unlink } });
+        toast("已解绑身份平台");
+        await renderMe(params);
+      } catch (error) {
+        showError(error);
+      }
+    }),
+  );
+  $$("[data-revoke-token]", view).forEach((button) =>
+    button.addEventListener("click", async () => {
+      try {
+        await api(`/api/v1/auth/tokens/${encodeURIComponent(button.dataset.revokeToken)}`, { method: "DELETE" });
+        toast("已撤销访问令牌");
+        await renderMe(params);
+      } catch (error) {
+        showError(error);
+      }
+    }),
+  );
+  $("#link-identity-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const box = $("#link-error", form);
+    box.classList.add("hidden");
+    try {
+      const result = await api("/api/v1/auth/link", {
+        method: "POST",
+        body: {
+          providerId: data.get("providerId") || undefined,
+          username: data.get("username") || undefined,
+          password: data.get("password") || undefined,
+          apiKey: data.get("apiKey") || undefined,
+        },
+      });
+      toast(result.linked === "already_linked" ? "该平台账号已绑定到当前账号" : "绑定成功");
+      await loadAuth();
+      await renderMe(params);
+    } catch (error) {
+      box.textContent = error.message;
+      box.classList.remove("hidden");
+    }
+  });
+  $("#token-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const box = $("#token-error", form);
+    box.classList.add("hidden");
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    try {
+      const rawDays = String(data.get("expiresInDays") || "").trim();
+      const result = await api("/api/v1/auth/tokens", {
+        method: "POST",
+        body: {
+          name: data.get("name") || undefined,
+          ...(rawDays ? { expiresInDays: Number(rawDays) } : {}),
+        },
+      });
+      const resultBox = $("#token-result");
+      if (resultBox) {
+        resultBox.innerHTML = `<div class="issue warning"><b>令牌只显示这一次，请立即复制保存：</b><div class="token-secret"><code>${esc(result.token)}</code><button class="btn btn-sm" id="copy-token" type="button">复制令牌</button></div><div class="muted small" style="margin-top:6px">MCP 端点：${esc(location.origin)}/mcp · 请求头 Authorization: Bearer &lt;令牌&gt;</div></div>`;
+        $("#copy-token")?.addEventListener("click", () => copyText(result.token, "令牌已复制"));
+      }
+      form.reset();
+      toast("访问令牌已创建");
+    } catch (error) {
+      box.textContent = error.message;
+      box.classList.remove("hidden");
+    } finally {
+      button.disabled = false;
+    }
+  });
 }
 
 // ----------------------------------------------------------- workspace

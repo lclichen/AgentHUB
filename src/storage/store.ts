@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 
 export type PackageRow = { name: string; title: string; description: string | null; createdAt: string; updatedAt: string };
 export type VersionStatus = "draft" | "published" | "deprecated";
+export type PackageType = "plain" | "apkg";
 export type VersionRow = {
   id: string;
   packageName: string;
@@ -20,6 +21,9 @@ export type VersionRow = {
   report: Record<string, unknown> | null;
   createdAt: string;
   publishedAt: string | null;
+  packageType: PackageType;
+  /** Non-secret metadata derived from an .apkg envelope (header/license/options/fingerprint). */
+  apkgMeta: Record<string, unknown> | null;
 };
 export type ImportStatus = "previewed" | "applied" | "discarded";
 export type ImportRow = {
@@ -39,6 +43,8 @@ export type ImportRow = {
   actor: string | null;
   ownerId?: number | null;
   ownerUsername?: string | null;
+  packageType?: PackageType;
+  apkgOptions?: Record<string, unknown> | null;
 };
 export type ConnectionRow = {
   id: string;
@@ -116,6 +122,7 @@ export type PackageMetaRow = {
   packageName: string;
   ownerId: number;
   ownerUsername: string;
+  packageType: PackageType;
   category: string;
   icon: string | null;
   downloads: number;
@@ -134,8 +141,40 @@ export type SessionRow = {
   username: string;
   role: string;
   email: string | null;
+  providerId: string | null;
+  externalUserId: string | null;
+  providerRole: string | null;
   createdAt: string;
   expiresAt: string;
+};
+export type ExternalIdentityRow = {
+  providerId: string;
+  externalUserId: string;
+  accountId: number;
+  username: string;
+  email: string | null;
+  providerRole: string;
+  createdAt: string;
+  updatedAt: string;
+};
+export type AccountRow = {
+  id: number;
+  username: string;
+  email: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+export type AccessTokenRow = {
+  id: string;
+  accountId: number;
+  name: string;
+  prefix: string;
+  role: string;
+  providerId: string | null;
+  externalUserId: string | null;
+  createdAt: string;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
 };
 
 function parseJson<T>(value: unknown, fallback: T): T {
@@ -194,6 +233,8 @@ export class HubStore {
         report_json TEXT,
         created_at TEXT NOT NULL,
         published_at TEXT,
+        package_type TEXT NOT NULL DEFAULT 'plain',
+        apkg_meta_json TEXT,
         UNIQUE(package_name, version)
       );
       CREATE TABLE IF NOT EXISTS imports (
@@ -212,7 +253,9 @@ export class HubStore {
         applied_at TEXT,
         actor TEXT,
         owner_id INTEGER,
-        owner_username TEXT
+        owner_username TEXT,
+        package_type TEXT NOT NULL DEFAULT 'plain',
+        apkg_options_json TEXT
       );
       CREATE TABLE IF NOT EXISTS connections (
         id TEXT PRIMARY KEY,
@@ -302,6 +345,7 @@ export class HubStore {
         package_name TEXT PRIMARY KEY COLLATE NOCASE,
         owner_id INTEGER NOT NULL DEFAULT 0,
         owner_username TEXT NOT NULL DEFAULT 'AgentHUB 官方',
+        package_type TEXT NOT NULL DEFAULT 'plain',
         category TEXT NOT NULL DEFAULT 'productivity',
         icon TEXT,
         downloads INTEGER NOT NULL DEFAULT 0,
@@ -327,11 +371,106 @@ export class HubStore {
         role TEXT NOT NULL,
         email TEXT,
         created_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL
+        expires_at TEXT NOT NULL,
+        provider_id TEXT,
+        external_user_id TEXT,
+        provider_role TEXT
+      );
+      CREATE TABLE IF NOT EXISTS accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL DEFAULT '',
+        email TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS external_identities (
+        provider_id TEXT NOT NULL,
+        external_user_id TEXT NOT NULL,
+        account_id INTEGER NOT NULL,
+        username TEXT NOT NULL,
+        email TEXT,
+        provider_role TEXT NOT NULL DEFAULT 'user',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (provider_id, external_user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_external_identities_account ON external_identities(account_id);
+      CREATE TABLE IF NOT EXISTS access_tokens (
+        id TEXT PRIMARY KEY,
+        account_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        prefix TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'user',
+        provider_id TEXT,
+        external_user_id TEXT,
+        created_at TEXT NOT NULL,
+        last_used_at TEXT,
+        expires_at TEXT
       );
     `);
     this.ensureColumn("imports", "owner_id", "INTEGER");
     this.ensureColumn("imports", "owner_username", "TEXT");
+    this.ensureColumn("imports", "package_type", "TEXT NOT NULL DEFAULT 'plain'");
+    this.ensureColumn("imports", "apkg_options_json", "TEXT");
+    this.ensureColumn("package_versions", "package_type", "TEXT NOT NULL DEFAULT 'plain'");
+    this.ensureColumn("package_versions", "apkg_meta_json", "TEXT");
+    this.ensureColumn("package_meta", "package_type", "TEXT NOT NULL DEFAULT 'plain'");
+    this.ensureColumn("sessions", "provider_id", "TEXT");
+    this.ensureColumn("sessions", "external_user_id", "TEXT");
+    this.ensureColumn("sessions", "provider_role", "TEXT");
+    this.migrateLegacyAccounts();
+  }
+
+  /**
+   * Existing single-platform deployments stored raw platform user ids in
+   * package_meta.owner_id / package_likes.user_id / sessions.user_id. Preserve
+   * them as canonical accounts whose legacy identity is (provider "default",
+   * external_user_id = old numeric id). Idempotent.
+   */
+  private migrateLegacyAccounts(): void {
+    const wanted = new Map<number, { username: string; email: string | null; role: string }>();
+    const learn = (id: unknown, username: unknown, email: unknown, role: unknown): void => {
+      const numeric = typeof id === "number" ? id : Number(id);
+      if (!Number.isInteger(numeric) || numeric <= 0) return;
+      const current = wanted.get(numeric);
+      const name = typeof username === "string" && username.trim() ? username.trim() : current?.username || `user-${numeric}`;
+      wanted.set(numeric, {
+        username: name,
+        email: typeof email === "string" ? email : current?.email ?? null,
+        role: role === "admin" ? "admin" : current?.role === "admin" ? "admin" : "user",
+      });
+    };
+    for (const row of this.db.prepare("SELECT owner_id, owner_username FROM package_meta WHERE owner_id > 0").all() as Array<Record<string, unknown>>) {
+      learn(row.owner_id, row.owner_username, null, "user");
+    }
+    for (const row of this.db.prepare("SELECT DISTINCT user_id FROM package_likes WHERE user_id > 0").all() as Array<Record<string, unknown>>) {
+      learn(row.user_id, null, null, "user");
+    }
+    for (const row of this.db.prepare("SELECT DISTINCT owner_id, owner_username FROM imports WHERE owner_id > 0").all() as Array<Record<string, unknown>>) {
+      learn(row.owner_id, row.owner_username, null, "user");
+    }
+    for (const row of this.db.prepare("SELECT DISTINCT user_id, username, email, role FROM sessions WHERE user_id > 0").all() as Array<Record<string, unknown>>) {
+      learn(row.user_id, row.username, row.email, row.role);
+    }
+    const now = nowIso();
+    for (const [accountId, info] of wanted) {
+      const existingAccount = this.getAccount(accountId);
+      if (!existingAccount) {
+        this.db
+          .prepare("INSERT INTO accounts(id, username, email, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+          .run(accountId, info.username, info.email, now, now);
+      }
+      const existingIdentity = this.getExternalIdentity("default", String(accountId));
+      if (!existingIdentity) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO external_identities(provider_id, external_user_id, account_id, username, email, provider_role, created_at, updated_at)
+             VALUES ('default', ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(String(accountId), accountId, info.username, info.email, info.role, now, now);
+      }
+    }
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -353,19 +492,28 @@ export class HubStore {
       .run(name, title, description, now, now);
   }
 
-  saveVersion(row: Omit<VersionRow, "id"> & { id?: string }): VersionRow {
+  saveVersion(
+    row: Omit<VersionRow, "id" | "packageType" | "apkgMeta"> & {
+      id?: string;
+      packageType?: PackageType;
+      apkgMeta?: Record<string, unknown> | null;
+    },
+  ): VersionRow {
     const id = row.id ?? randomUUID();
     const existing = this.getVersion(row.packageName, row.version);
     const finalId = existing?.id ?? id;
+    const packageType: PackageType = row.packageType === "apkg" ? "apkg" : "plain";
+    const apkgMeta = row.apkgMeta ?? null;
     this.db
       .prepare(
-        `INSERT INTO package_versions(id, package_name, version, channel, title, description, manifest_json, source_json, digest, artifact_ref, status, report_json, created_at, published_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO package_versions(id, package_name, version, channel, title, description, manifest_json, source_json, digest, artifact_ref, status, report_json, created_at, published_at, package_type, apkg_meta_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(package_name, version) DO UPDATE SET
            channel = excluded.channel, title = excluded.title, description = excluded.description,
            manifest_json = excluded.manifest_json, source_json = excluded.source_json,
            digest = excluded.digest, artifact_ref = excluded.artifact_ref, status = excluded.status,
-           report_json = excluded.report_json, published_at = excluded.published_at`,
+           report_json = excluded.report_json, published_at = excluded.published_at,
+           package_type = excluded.package_type, apkg_meta_json = excluded.apkg_meta_json`,
       )
       .run(
         finalId,
@@ -382,6 +530,8 @@ export class HubStore {
         row.report ? JSON.stringify(row.report) : null,
         row.createdAt,
         row.publishedAt ?? null,
+        packageType,
+        apkgMeta ? JSON.stringify(apkgMeta) : null,
       );
     return this.getVersion(row.packageName, row.version)!;
   }
@@ -402,6 +552,8 @@ export class HubStore {
       report: raw.report_json ? parseJson<Record<string, unknown> | null>(raw.report_json, null) : null,
       createdAt: String(raw.created_at),
       publishedAt: typeof raw.published_at === "string" ? raw.published_at : null,
+      packageType: raw.package_type === "apkg" ? "apkg" : "plain",
+      apkgMeta: raw.apkg_meta_json ? parseJson<Record<string, unknown> | null>(raw.apkg_meta_json, null) : null,
     };
   }
 
@@ -476,8 +628,8 @@ export class HubStore {
     const createdAt = nowIso();
     this.db
       .prepare(
-        `INSERT INTO imports(id, format, filename, source_path, source_digest, digest, package_name, package_version, report_json, staged_ref, status, created_at, applied_at, actor, owner_id, owner_username)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+        `INSERT INTO imports(id, format, filename, source_path, source_digest, digest, package_name, package_version, report_json, staged_ref, status, created_at, applied_at, actor, owner_id, owner_username, package_type, apkg_options_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -495,6 +647,8 @@ export class HubStore {
         input.actor ?? null,
         input.ownerId ?? null,
         input.ownerUsername ?? null,
+        input.packageType === "apkg" ? "apkg" : "plain",
+        input.apkgOptions ? JSON.stringify(input.apkgOptions) : null,
       );
     return this.getImport(id)!;
   }
@@ -517,6 +671,8 @@ export class HubStore {
       actor: typeof raw.actor === "string" ? raw.actor : null,
       ownerId: typeof raw.owner_id === "number" ? raw.owner_id : null,
       ownerUsername: typeof raw.owner_username === "string" ? raw.owner_username : null,
+      packageType: raw.package_type === "apkg" ? "apkg" : "plain",
+      apkgOptions: raw.apkg_options_json ? parseJson<Record<string, unknown> | null>(raw.apkg_options_json, null) : null,
     };
   }
 
@@ -899,6 +1055,7 @@ export class HubStore {
       packageName: String(raw.package_name),
       ownerId: Number(raw.owner_id ?? 0),
       ownerUsername: String(raw.owner_username ?? "AgentHUB 官方"),
+      packageType: raw.package_type === "apkg" ? "apkg" : "plain",
       category: String(raw.category ?? "productivity"),
       icon: typeof raw.icon === "string" ? raw.icon : null,
       downloads: Number(raw.downloads ?? 0),
@@ -915,20 +1072,21 @@ export class HubStore {
 
   ensurePackageMeta(
     packageName: string,
-    defaults: Partial<Pick<PackageMetaRow, "ownerId" | "ownerUsername" | "category" | "icon" | "featured">> = {},
+    defaults: Partial<Pick<PackageMetaRow, "ownerId" | "ownerUsername" | "packageType" | "category" | "icon" | "featured">> = {},
   ): PackageMetaRow {
     const existing = this.getPackageMeta(packageName);
     if (existing) return existing;
     const now = nowIso();
     this.db
       .prepare(
-        `INSERT INTO package_meta(package_name, owner_id, owner_username, category, icon, downloads, installs, likes, featured, title_override, description_override, tags_override_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, NULL, NULL, NULL, ?, ?)`,
+        `INSERT INTO package_meta(package_name, owner_id, owner_username, package_type, category, icon, downloads, installs, likes, featured, title_override, description_override, tags_override_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, NULL, NULL, NULL, ?, ?)`,
       )
       .run(
         packageName,
         defaults.ownerId ?? 0,
         defaults.ownerUsername ?? "AgentHUB 官方",
+        defaults.packageType === "apkg" ? "apkg" : "plain",
         defaults.category ?? "productivity",
         defaults.icon ?? null,
         defaults.featured ? 1 : 0,
@@ -952,6 +1110,7 @@ export class HubStore {
         PackageMetaRow,
         | "ownerId"
         | "ownerUsername"
+        | "packageType"
         | "category"
         | "icon"
         | "featured"
@@ -966,12 +1125,13 @@ export class HubStore {
     const next = { ...existing, ...patch, updatedAt: nowIso() };
     this.db
       .prepare(
-        `UPDATE package_meta SET owner_id = ?, owner_username = ?, category = ?, icon = ?, featured = ?,
+        `UPDATE package_meta SET owner_id = ?, owner_username = ?, package_type = ?, category = ?, icon = ?, featured = ?,
            title_override = ?, description_override = ?, tags_override_json = ?, updated_at = ? WHERE package_name = ?`,
       )
       .run(
         next.ownerId,
         next.ownerUsername,
+        next.packageType === "apkg" ? "apkg" : "plain",
         next.category,
         next.icon,
         next.featured ? 1 : 0,
@@ -1029,12 +1189,16 @@ export class HubStore {
     username: string;
     role: string;
     email?: string | null;
+    providerId?: string | null;
+    externalUserId?: string | null;
+    providerRole?: string | null;
     createdAt?: string;
     expiresAt: string;
   }): void {
     this.db
       .prepare(
-        "INSERT OR REPLACE INTO sessions(sid_hash, user_id, username, role, email, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        `INSERT OR REPLACE INTO sessions(sid_hash, user_id, username, role, email, provider_id, external_user_id, provider_role, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.sidHash,
@@ -1042,6 +1206,9 @@ export class HubStore {
         input.username,
         input.role,
         input.email ?? null,
+        input.providerId ?? null,
+        input.externalUserId ?? null,
+        input.providerRole ?? null,
         input.createdAt ?? nowIso(),
         input.expiresAt,
       );
@@ -1058,6 +1225,9 @@ export class HubStore {
       username: String(row.username),
       role: String(row.role),
       email: typeof row.email === "string" ? row.email : null,
+      providerId: typeof row.provider_id === "string" ? row.provider_id : null,
+      externalUserId: typeof row.external_user_id === "string" ? row.external_user_id : null,
+      providerRole: typeof row.provider_role === "string" ? row.provider_role : null,
       createdAt: String(row.created_at),
       expiresAt: String(row.expires_at),
     };
@@ -1074,6 +1244,203 @@ export class HubStore {
 
   pruneSessions(now = new Date().toISOString()): void {
     this.db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now);
+  }
+
+  // ------------------------------------------------------ accounts & identities
+
+  getAccount(id: number): AccountRow | null {
+    const row = this.db.prepare("SELECT * FROM accounts WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: Number(row.id),
+      username: String(row.username ?? ""),
+      email: typeof row.email === "string" ? row.email : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  private externalIdentityFromRow(raw: Record<string, unknown>): ExternalIdentityRow {
+    return {
+      providerId: String(raw.provider_id),
+      externalUserId: String(raw.external_user_id),
+      accountId: Number(raw.account_id),
+      username: String(raw.username),
+      email: typeof raw.email === "string" ? raw.email : null,
+      providerRole: String(raw.provider_role ?? "user"),
+      createdAt: String(raw.created_at),
+      updatedAt: String(raw.updated_at),
+    };
+  }
+
+  getExternalIdentity(providerId: string, externalUserId: string): ExternalIdentityRow | null {
+    const row = this.db
+      .prepare("SELECT * FROM external_identities WHERE provider_id = ? AND external_user_id = ?")
+      .get(providerId, externalUserId) as Record<string, unknown> | undefined;
+    return row ? this.externalIdentityFromRow(row) : null;
+  }
+
+  listExternalIdentities(accountId: number): ExternalIdentityRow[] {
+    const rows = this.db
+      .prepare("SELECT * FROM external_identities WHERE account_id = ? ORDER BY created_at ASC")
+      .all(accountId) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.externalIdentityFromRow(row));
+  }
+
+  /**
+   * Resolve a verified provider identity to a canonical AgentHUB account.
+   * First login from a provider creates the account; the legacy `default`
+   * provider prefers the old numeric platform id as account id so existing
+   * ownership rows stay attached.
+   */
+  resolveExternalIdentity(input: {
+    providerId: string;
+    externalUserId: string;
+    username: string;
+    email?: string | null;
+    providerRole: string;
+  }): { accountId: number; created: boolean } {
+    const now = nowIso();
+    const existing = this.getExternalIdentity(input.providerId, input.externalUserId);
+    if (existing) {
+      this.db
+        .prepare("UPDATE external_identities SET username = ?, email = ?, provider_role = ?, updated_at = ? WHERE provider_id = ? AND external_user_id = ?")
+        .run(input.username, input.email ?? null, input.providerRole, now, input.providerId, input.externalUserId);
+      this.db
+        .prepare("UPDATE accounts SET username = ?, email = COALESCE(?, email), updated_at = ? WHERE id = ?")
+        .run(input.username, input.email ?? null, now, existing.accountId);
+      return { accountId: existing.accountId, created: false };
+    }
+    let accountId: number | null = null;
+    if (input.providerId === "default" && /^\d+$/.test(input.externalUserId)) {
+      const numeric = Number(input.externalUserId);
+      if (Number.isSafeInteger(numeric) && numeric > 0 && !this.getAccount(numeric)) {
+        this.db
+          .prepare("INSERT INTO accounts(id, username, email, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+          .run(numeric, input.username, input.email ?? null, now, now);
+        accountId = numeric;
+      }
+    }
+    if (accountId === null) {
+      const result = this.db
+        .prepare("INSERT INTO accounts(username, email, created_at, updated_at) VALUES (?, ?, ?, ?)")
+        .run(input.username, input.email ?? null, now, now);
+      accountId = Number(result.lastInsertRowid);
+    }
+    this.db
+      .prepare(
+        `INSERT INTO external_identities(provider_id, external_user_id, account_id, username, email, provider_role, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(input.providerId, input.externalUserId, accountId, input.username, input.email ?? null, input.providerRole, now, now);
+    return { accountId, created: true };
+  }
+
+  /** Attach an additional provider identity to an existing account. */
+  linkExternalIdentity(
+    accountId: number,
+    input: { providerId: string; externalUserId: string; username: string; email?: string | null; providerRole: string },
+  ): "linked" | "already_linked" | "conflict" {
+    const existing = this.getExternalIdentity(input.providerId, input.externalUserId);
+    const now = nowIso();
+    if (existing) {
+      if (existing.accountId !== accountId) return "conflict";
+      this.db
+        .prepare("UPDATE external_identities SET username = ?, email = ?, provider_role = ?, updated_at = ? WHERE provider_id = ? AND external_user_id = ?")
+        .run(input.username, input.email ?? null, input.providerRole, now, input.providerId, input.externalUserId);
+      return "already_linked";
+    }
+    this.db
+      .prepare(
+        `INSERT INTO external_identities(provider_id, external_user_id, account_id, username, email, provider_role, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(input.providerId, input.externalUserId, accountId, input.username, input.email ?? null, input.providerRole, now, now);
+    return "linked";
+  }
+
+  unlinkExternalIdentity(accountId: number, providerId: string): boolean {
+    const result = this.db
+      .prepare("DELETE FROM external_identities WHERE account_id = ? AND provider_id = ?")
+      .run(accountId, providerId);
+    return Number(result.changes) > 0;
+  }
+
+  // ---------------------------------------------------------- access tokens
+
+  createAccessToken(input: {
+    id: string;
+    accountId: number;
+    name: string;
+    tokenHash: string;
+    prefix: string;
+    role: string;
+    providerId?: string | null;
+    externalUserId?: string | null;
+    expiresAt?: string | null;
+  }): AccessTokenRow {
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO access_tokens(id, account_id, name, token_hash, prefix, role, provider_id, external_user_id, created_at, last_used_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+      )
+      .run(
+        input.id,
+        input.accountId,
+        input.name,
+        input.tokenHash,
+        input.prefix,
+        input.role === "admin" ? "admin" : "user",
+        input.providerId ?? null,
+        input.externalUserId ?? null,
+        now,
+        input.expiresAt ?? null,
+      );
+    return this.getAccessToken(input.id)!;
+  }
+
+  private accessTokenFromRow(raw: Record<string, unknown>): AccessTokenRow {
+    return {
+      id: String(raw.id),
+      accountId: Number(raw.account_id),
+      name: String(raw.name),
+      prefix: String(raw.prefix),
+      role: String(raw.role ?? "user"),
+      providerId: typeof raw.provider_id === "string" ? raw.provider_id : null,
+      externalUserId: typeof raw.external_user_id === "string" ? raw.external_user_id : null,
+      createdAt: String(raw.created_at),
+      lastUsedAt: typeof raw.last_used_at === "string" ? raw.last_used_at : null,
+      expiresAt: typeof raw.expires_at === "string" ? raw.expires_at : null,
+    };
+  }
+
+  getAccessToken(id: string): AccessTokenRow | null {
+    const row = this.db.prepare("SELECT * FROM access_tokens WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return row ? this.accessTokenFromRow(row) : null;
+  }
+
+  findAccessTokenByHash(tokenHash: string): AccessTokenRow | null {
+    const row = this.db.prepare("SELECT * FROM access_tokens WHERE token_hash = ?").get(tokenHash) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    const token = this.accessTokenFromRow(row);
+    if (token.expiresAt && Date.parse(token.expiresAt) <= Date.now()) return null;
+    this.db.prepare("UPDATE access_tokens SET last_used_at = ? WHERE id = ?").run(nowIso(), token.id);
+    return token;
+  }
+
+  listAccessTokens(accountId: number): AccessTokenRow[] {
+    const rows = this.db
+      .prepare("SELECT * FROM access_tokens WHERE account_id = ? ORDER BY created_at DESC")
+      .all(accountId) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.accessTokenFromRow(row));
+  }
+
+  revokeAccessToken(accountId: number, id: string): boolean {
+    const result = this.db.prepare("DELETE FROM access_tokens WHERE id = ? AND account_id = ?").run(id, accountId);
+    return Number(result.changes) > 0;
   }
 
   listAudit(limit = 100): AuditRow[] {

@@ -11,6 +11,7 @@
 | `skill-creator` | ZCode 官方 `skill-creator@0.1.0` | MIT（插件 manifest 声明） | `SOURCE.md` 随技能附带 |
 | `web-ui-tester` | ZCode 官方 `browser-use@0.5.3` → `skills/web-gui-tester` | MIT（插件 manifest 声明） | `SOURCE.md` 随技能附带 |
 | `bundle-reviewer` | AgentHUB 自建 | 内部示例 | 校验/修复配置包 |
+| `agenthub-publisher` | AgentHUB 自建 | 内部示例 | 发布助手技能：通过 HTTP MCP + share_file 校验/预览/发布（普通 zip / 加密 APKG） |
 
 技能运行所需 Python/Node/LibreOffice 等依赖不在包内安装，请查看各 bundle `readme.md`。
 

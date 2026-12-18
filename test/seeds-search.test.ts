@@ -20,13 +20,14 @@ test("seeds the built-in bundle catalog idempotently and searches it", async (t)
 
   const first = service.seedBuiltins();
   assert.deepEqual(first.failed, []);
-  assert.equal(first.loaded.length, 7);
+  assert.equal(first.loaded.length, 8);
   assert.ok(first.loaded.some((item) => item.name === "office-presentations"));
   assert.ok(first.loaded.some((item) => item.name === "web-ui-tester"));
+  assert.ok(first.loaded.some((item) => item.name === "agenthub-publisher"));
 
   const second = service.seedBuiltins();
   assert.equal(second.loaded.length, 0);
-  assert.equal(second.skipped.length, 7);
+  assert.equal(second.skipped.length, 8);
 
   const ppt = service.searchPackages({ q: "PPT", limit: 5 });
   assert.equal(ppt.items[0].name, "office-presentations");

@@ -2,7 +2,7 @@
   "name": "agenthub",
   "version": "0.2.0",
   "private": true,
-  "description": "AgentHUB \u2014 internal Agent configuration bundle registry, external-format importer and Agent validation workbench",
+  "description": "AgentHUB — internal Agent configuration bundle registry, external-format importer and Agent validation workbench",
   "type": "module",
   "engines": {
     "node": ">=22.19.0"
@@ -14,8 +14,10 @@
     "serve": "node --experimental-strip-types --no-warnings=ExperimentalWarning src/cli.ts serve"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "js-yaml": "^4.1.0",
-    "jszip": "^3.10.2"
+    "jszip": "^3.10.2",
+    "zod": "^3.25.76"
   },
   "devDependencies": {
     "@types/js-yaml": "^4.0.9",

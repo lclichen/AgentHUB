@@ -216,7 +216,7 @@ agenthub/
 - `src/services/hub.ts`：业务编排（导入 preview/stage/apply、包版本/发布/导出、连接/密钥、Run 事件/SSE/取消、测试套件/结果、修复提案/应用、审计）。
 - `src/server/app.ts` + `public/`：HTTP API + SSE + 可选 Bearer Token + 静态工作台。
 - `src/cli.ts`：`import`（目录/zip）、`import-marketplace`、`detect`、`validate`、`serve`。
-- `seeds/`：7 个内置种子配置包，`startServer` 启动时通过 `hub.seedBuiltins()` 幂等发布；`HubService.searchPackages()` 提供加权搜索。
+- `seeds/`：8 个内置种子配置包，`startServer` 启动时通过 `hub.seedBuiltins()` 幂等发布；`HubService.searchPackages()` 提供加权搜索。
 
 实际 API 路由（与 §5 草案的差异）：
 

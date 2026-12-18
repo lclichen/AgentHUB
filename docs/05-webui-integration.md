@@ -73,7 +73,7 @@ Agent 平台（sandbox-platform，默认 :3000） ◀── 服务端校验账�
 | `AGENTHUB_COOKIE_SECURE` | HTTPS 部署设 `1`，会话 cookie 加 `Secure` |
 | `AGENTHUB_IMPORT_ROOTS` | 管理员按目录路径导入时允许的根目录（逗号分隔）；默认禁用，仅 zip 上传 |
 
-启动时 `startServer()` 会自动执行 `seedBuiltins()`，从仓库 `seeds/` 幂等导入 7 个内置 Agents包并标记 `published`（已存在的 `name@version` 不覆盖）；`seeds/catalog.json` 提供图标/分类/精选展示属性。
+启动时 `startServer()` 会自动执行 `seedBuiltins()`，从仓库 `seeds/` 幂等导入 8 个内置 Agents包并标记 `published`（已存在的 `name@version` 不覆盖）；`seeds/catalog.json` 提供图标/分类/精选展示属性。
 
 当前内置 Agents包（搜索 `Agents包` 目录/详情可直接看到）：
 
@@ -518,7 +518,7 @@ async function agentHubUserCookie(platformApiKey: string): Promise<string> {
 - Agent 平台账号密码登录 + 平台 API Key 换会话（`/auth/login`、`/auth/exchange`、`/auth/me`、`/auth/logout`、`/auth/config`）
 - 搜索 / 列表 / 分类 / 详情 / 版本 / 文件预览 / 导出 zip / 下载计数
 - 用户发布（preview/publish）、新版本、名称保护、元数据编辑、喜欢/收藏、安装计数、我的发布/收藏
-- 7 个内置种子 Agents包（`seeds/`），启动自动幂等导入
+- 8 个内置种子 Agents包（`seeds/`），启动自动幂等导入
 - 管理台（导入/连接/运行/测试/修复/审计）API + Web 页面
 
 **已知未做 / 限制**：
@@ -542,3 +542,134 @@ async function agentHubUserCookie(platformApiKey: string): Promise<string> {
 7. 普通用户修改别人包/发布官方名 → 403；未登录调用户接口 → 401；
 8. `POST /like`、`POST /install`、`GET /export` 后详情统计数值变化正确；
 9. 断开/错误 token 返回 401/502 可读错误，不泄露上游密钥或内部堆栈。
+
+---
+
+## 9. 2026-12-18 追加：多身份平台、两类 Agents包与 HTTP MCP
+
+> 本节是最新契约；与上文旧描述冲突时以本节和 `docs/06-mcp-and-apkg-publishing.md` 末尾“已实现”章节为准。
+
+### 9.1 多身份平台（多个独立部署的 WebUI / 身份平台）
+
+AgentHUB 现在支持同时接入多个独立的身份平台（例如不同服务器上的 WebUI 各自连接自己的 sandbox-platform）。
+
+**配置（二选一，设置后优先于旧的单平台变量）：**
+
+```jsonc
+// AGENTHUB_AUTH_PROVIDERS_FILE 指向的 JSON 文件，或直接放在 AGENTHUB_AUTH_PROVIDERS
+{
+  "providers": [
+    { "id": "webui-a", "label": "WebUI A", "platformUrl": "http://127.0.0.1:3000", "publicUrl": "http://webui-a.example", "trustedAdmins": true },
+    { "id": "webui-b", "label": "WebUI B", "platformUrl": "http://127.0.0.1:3100", "publicUrl": "http://webui-b.example" }
+  ]
+}
+```
+
+- `id` 是稳定标识（`^[a-z0-9][a-z0-9_-]{0,31}$`），**上线后不要改名**——它参与 `(providerId, externalUserId)` 身份映射。旧单平台配置自动注册为 `id="default"`，并保留“平台管理员=AgentHUB 管理员”的旧行为；显式多平台配置的 `trustedAdmins` 默认 `false`，必须显式信任某身份平台的管理员。
+- **账号模型**：`accounts`（AgentHUB 规范账号，数字 id） + `external_identities(provider_id, external_user_id, account_id, ...)`。**不同平台即使数字用户 id 相同也是两个账号**；包的 `owner_id`、`package_likes.user_id`、会话和访问令牌都绑定规范账号 id。旧数据启动时自动迁移为 `provider="default"` 的外部身份。
+- **登录 / 换票需指定 provider**：`POST /api/v1/auth/login` body 增加 `provider`；`POST /api/v1/auth/exchange` 用 `X-Auth-Provider` 头、query `provider` 或 body `provider`。只有一个 provider 时可以省略；多个 provider 省略返回 `400 provider_required`，未知 id 返回 `400 unknown_provider`。`GET /api/v1/auth/config` 新增 `providers[]`、`defaultProviderId`，旧的 `platformPublicUrl/registerMode/oidc` 仍返回第一个 provider 的值以兼容。Web 登录页在多 provider 时显示下拉选择。
+- **管理角色**：`user.providerRole` 保存平台原始角色；`user.role` 是 AgentHUB 生效角色：仅当 `providerRole==="admin"` 且该 provider `trustedAdmins=true` 时才是 `admin`。
+- **绑定同一人的多个平台账号**：
+  - `GET /api/v1/auth/identities`：列出当前账号绑定的外部身份（providerId/providerLabel/username/email/providerRole）。
+  - `POST /api/v1/auth/link`（需登录）：body `{ providerId?, username?, password? }` 或 `{ providerId?, apiKey? }`；向对应身份平台验证后把该外部身份绑定到当前规范账号。已经被其他账号绑定的身份返回 `409 identity_conflict`（不会自动合并账号）；重复绑定返回 `linked:"already_linked"`。
+  - `POST /api/v1/auth/unlink`（需登录）：body `{ providerId }`；至少保留一个绑定身份，否则 `409 last_identity`。
+  - 绑定后任一平台登录都会解析到同一规范账号，管理的包/收藏/令牌完全一致。
+- **个人访问令牌（供 HTTP MCP / 自动化）**：
+  - `POST /api/v1/auth/tokens` body `{ name?, expiresInDays? }` → 返回 `{ token: "ahub_...", accessToken }`，**令牌只显示一次**；数据库只存 sha256 哈希。
+  - `GET /api/v1/auth/tokens` 列出（只含 prefix/角色/时间，不含原文）；`DELETE /api/v1/auth/tokens/:id` 撤销。
+  - 服务端 `/api/v1/*` 也接受 `Authorization: Bearer ahub_...`（按创建时的角色授权；不再是 Cookie 专属）。`AGENTHUB_API_TOKEN` 服务管理员 token 仍保留，仅用于服务间调用。
+- **WebUI BFF 接入**：每个 WebUI/身份平台在 BFF 里调用 `/auth/exchange` 时带上自己的 `X-Auth-Provider: <provider id>` 即可；同一个用户在不同 WebUI 上发布的内容可通过绑定合并到同一 AgentHUB 账号。
+
+### 9.2 两类 Agents 包：`plain` 与 `apkg`
+
+每个包的 `package` 视图、版本对象和列表项新增 `packageType: "plain" | "apkg"`（`encrypted` 布尔便捷字段）。**同一包一旦按某类型发布过版本，新版本必须保持相同类型**（否则 `409 package_type_mismatch`；preview 会返回 `typeConflict` 且 `canPublish:false`）。
+
+#### 普通明文压缩包（`plain`，默认）
+
+行为同前：`POST /api/v1/publish/preview` 上传 zip → `POST /api/v1/publish` → 导出 `.zip`。
+
+#### 加密 APKG 包（`apkg`）
+
+两条发布路径：
+
+1. **上传明文 zip，选中 `packageType=apkg`（服务端加密打包）**
+   - preview：`POST /api/v1/publish/preview?filename=x.zip&packageType=apkg&harden=true&pythonBytecode=false&compilePython=false&stripPythonDocstrings=false&watermarkMd=false&expiresAt=2030-01-01&maxImports=5`（或 `apkgOptions=<JSON>`）；MCP 用 `agenthub_preview_publish` 的 `packageType:"apkg"` + `apkgOptions`。
+   - 服务端要求配置 `AGENTHUB_APKG_BIN`（完整发布方版 `apkg-publisher`）与 `AGENTHUB_APKG_RECIPIENT`（接收方公钥 JSON）；preview 仅预检可用性并把选项存入导入草稿。
+   - publish：校验明文 bundle → 应用标题/简介/标签/版本覆盖 → 调 `apkg-publisher pack`（固定 argv、无 shell、超时/输出大小限制）→ 只把 `.apkg` 密文字节存入 `data/apkg-artifacts/<sha256>.apkg`；明文暂存目录立即删除，**不写入普通 artifacts 目录**。
+   - `AGENTHUB_APKG_CUSTOMER` 固定 `--buyer`（同时用于水印与 header）；`watermarkMd=true` 需要配置客户标识。`AGENTHUB_APKG_TOOL` 可选透传为 `--apkg-tool`（把客户运行版打进 Python runtime）。
+2. **直接上传已加密 `.apkg`**
+   - preview 自动按 APKG2 魔数识别（显式传 `packageType=plain` 会返回 400 `package_type_mismatch`）；只解析明文 header（`name/title/description/version/channel/buyer/recipient/license`）；无 `.apkg` 打包依赖。
+   - publish：`version` 已写入包体，传入不同版本返回 `400 version_locked`；标题/简介/标签/分类/图标可覆盖为展示元数据（不改包体）；只保存 `.apkg` 密文字节。
+
+**APKG 包的不透明保证：**
+
+- `GET .../versions/:version/files/*` → `403 { code: "encrypted_package" }`（不提供明文文件预览）。
+- `GET .../versions/:version` 返回 `files: []`、`filesWithheld: true`、`apkg: {...}`（明文头/打包方式/接收方/许可/大小/指纹/选项），不返回明文文件清单。
+- `GET .../versions/:version/export` 对 APKG 版本返回 **`.apkg`**（`Content-Type: application/octet-stream`，`Content-Disposition: <name>-<version>.apkg`），字节与存储的密文一致，`.apkg` header 的 sha256 即 version.digest。
+- `POST /api/v1/exports` 多包导出遇到 APKG 版本时只放入 `<name>/<version>/<name>-<version>.apkg` 并在 `release.json` 标记 `packageType:"apkg"`；**绝不包含 `.pi/**` 明文**。
+- 下载/安装接口同样只给出 `.apkg`；`recordInstall` 返回 `packageType` 和对应 `.apkg` 安装步骤。
+- `validate` 对 APKG 版本返回存储的校验/头部摘要报告（不重新解密校验）。
+- AgentHUB **不实现** `.apkg` 加解密、不调用 `open`/`seal`/`identity`、不读取私钥；`AGENTHUB_APKG_RECIPIENT` 只是公钥。
+
+`GET /api/v1/capabilities`（公开）返回 `{ apkg: { available, recipientId, customer, watermarkAvailable, error? } }`；`GET /api/v1/auth/config` 不含路径等内部信息。
+
+### 9.3 HTTP MCP：`POST /mcp`（Streamable HTTP，无状态）
+
+- 使用 `@modelcontextprotocol/sdk` 的 `McpServer` + `StreamableHTTPServerTransport`，`sessionIdGenerator: undefined`、`enableJsonResponse: true`；每个请求独立鉴权，**无跨请求会话**。`GET/DELETE /mcp` 返回 405 `Allow: POST`。
+- **鉴权（按请求头）**：
+  - `Authorization: Bearer <AGENTHUB_API_TOKEN>` → 服务管理员（仅管理员/团队场景）；
+  - `Authorization: Bearer ahub_...` → 个人访问令牌（推荐普通用户发布 Agent 使用）；
+  - `Authorization: Bearer sk_...` 或 `X-Platform-API-Key: sk_...` → 平台 API Key，用 `X-Auth-Provider: <providerId>`（或 query `provider=`）指定身份平台；单 provider 可省略；每次调用经平台 `/api/v1/auth/me` 校验（30 秒短缓存）；返回普通用户身份；
+  - 也接受 `X-AgentHUB-Token: <token>`；`AGENTHUB_AUTH_DISABLED=1` 时无凭证视为本地管理员。
+  - 未认证返回 HTTP 401 + `WWW-Authenticate: Bearer realm="agenthub"`，错误体为 JSON-RPC error（`data.providers` 列出可用 provider）。
+- **share_file 上传契约**：MCP 工具**不接受 base64 或服务端本地路径**。Agent 先在 pi-web 会话里调用内置 `share_file({ path })` 得到 `http(s)://<webui>/api/share/<token>`，再把该 URL 作为 `shareUrl` 传给工具。
+  - 服务端必须配置 `AGENTHUB_SHARE_ORIGINS`（逗号分隔的 WebUI origin 列表；也支持 `HubServiceOptions.shareOrigins`）。未配置返回 `503 share_origin_not_configured`；不在列表返回 `403 share_origin_not_allowed`。
+  - 只接受路径严格匹配 `/api/share/<token>`（token `[A-Za-z0-9_-]{16,64}`）、http/https、无凭据/query/hash；**不跟随重定向**（3xx → `502 share_fetch_redirect`），20 秒超时、最大 200MB，404→`share_not_found`、410→`share_expired`；错误文案与日志不包含 URL/token。
+  - pi-web 的 `share_file` 链接默认 30 分钟/10 次下载，AgentHUB 每次 validate/preview 会消耗一次下载次数；Agent 应只取一次并复用预览结果。`share_file` URL 前缀由 pi-web 管理员「对外访问地址」/`PI_WEB_PUBLIC_URL` 决定，需保证 AgentHUB 所在服务器能访问到该地址。
+- **工具列表**（全部返回 JSON 文本，错误为 `isError:true` + JSON `{error, code, status?, details?}`）：
+
+| 工具 | 输入 | 说明 |
+|---|---|---|
+| `agenthub_whoami` | — | 当前账号/provider/角色、apkg 能力、shareOrigins 是否配置 |
+| `agenthub_search_packages` | `query?, category?, tag?, sort?, limit?` | 搜索已发布 Agents 包 |
+| `agenthub_list_categories` | — | 分类及计数 |
+| `agenthub_get_package` | `name, version?` | 包详情/版本列表/选中版本详情（APKG 只返回明文头） |
+| `agenthub_list_my_packages` | — | 当前账号拥有的包 |
+| `agenthub_validate_bundle` | `shareUrl, filename?` | 拉取并校验 zip 或解析 .apkg 头，不落草稿 |
+| `agenthub_preview_publish` | `shareUrl, filename?, packageType? ("plain"\|"apkg"), apkgOptions?` | 生成预览，返回 `importId/validation/draft/existingPackage/canPublish/packageType/apkg`；不发布 |
+| `agenthub_publish_package` | `importId, title?, description?, tags?, category?, icon?, version?` | 正式发布预览草稿；先由 Agent 展示预览并取得用户确认 |
+| `agenthub_update_package_meta` | `name, title?, description?, tags?, category?, icon?` | 修改自己包的展示信息 |
+| `agenthub_export_bundle` | `name, version?` | 普通包返回 zip；APKG 只返回 `.apkg`（≤4MB 附 base64，否则用 `downloadUrl` 带 Bearer 下载） |
+
+- pi-web 接入示例（服务端 MCP 配置，HTTP 服务器端运行）：
+  ```json
+  {
+    "mcpServers": {
+      "agenthub": {
+        "url": "http://<agenthub-host>:8791/mcp",
+        "headers": { "Authorization": "Bearer ${AGENTHUB_USER_TOKEN}" }
+      }
+    }
+  }
+  ```
+  令牌由用户在 AgentHUB「我的 → MCP 访问令牌」创建（或 BFF 用平台 API Key + `X-Auth-Provider` 代理注入；不要把令牌写进共享配置包或 `.pi/mcp.json` 提交到包）。pi-web 的 HTTP MCP 由其服务器发起请求，因此 AgentHUB 需对 pi-web 服务器可达；AgentHUB 拉取 `share_file` 链接则需对 pi-web 的对外地址可达。
+
+### 9.4 本轮新增/变更 API 速查
+
+- 认证：`GET /auth/config`（+`providers/defaultProviderId`）、`POST /auth/login`（+`provider`）、`POST /auth/exchange`（+provider）、`GET /auth/identities`、`POST /auth/link`、`POST /auth/unlink`、`GET/POST /auth/tokens`、`DELETE /auth/tokens/:id`。
+- 能力：`GET /api/v1/capabilities`。
+- 发布：`POST /api/v1/publish/preview` 支持 `.apkg` 字节与 query 参数 `packageType`、`harden`、`hardenPython`、`pythonBytecode`、`compilePython`、`stripPythonDocstrings`、`watermarkMd`、`expiresAt`、`maxImports`（或 `apkgOptions` JSON）；`POST /api/v1/publish` async 发布，body 多了 `packageType`（需与 preview 一致）。
+- 包视图：列表/详情/版本带 `packageType`、`encrypted`、`apkgMeta`；APKG 版本 `files: []`、`filesWithheld: true`。
+- MCP：`POST /mcp`。
+
+### 9.5 配置项速查（新增）
+
+| 变量 | 作用 |
+|---|---|
+| `AGENTHUB_AUTH_PROVIDERS_FILE` / `AGENTHUB_AUTH_PROVIDERS` | 多身份平台配置（二选一；覆盖单平台变量） |
+| `AGENTHUB_SHARE_ORIGINS` | 允许的 `share_file` WebUI origin，逗号分隔；不配置则 MCP 上传不可用 |
+| `AGENTHUB_APKG_BIN` | 服务端完整版 `apkg-publisher` 可执行文件（只用于 `pack`） |
+| `AGENTHUB_APKG_RECIPIENT` | 接收方公钥 JSON 路径（可公开分发，不是私钥） |
+| `AGENTHUB_APKG_CUSTOMER` | 固定客户标识（`--buyer`；水印必需） |
+| `AGENTHUB_APKG_TOOL` | 可选客户运行版路径（`--apkg-tool`） |
+| `AGENTHUB_APKG_TIMEOUT_MS` | 打包超时，默认 300000 |

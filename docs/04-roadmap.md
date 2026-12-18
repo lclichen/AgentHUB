@@ -59,7 +59,7 @@ Phase 1 尚未完成：
 
 Phase 2 尚未完成：
 
-- [ ] `.apkg` 集成：调用 `apkg-publisher pack` 加密导出、读取 `.apkg` 明文头入库（当前只处理明文 bundle zip；**绝不**在 Hub 解密 `.apkg`）。
+- [x] `.apkg` 集成：调用 `apkg-publisher pack` 加密导出、读取 `.apkg` 明文头入库（2026-12-18 完成；**绝不**在 Hub 解密 `.apkg`）。
 - [ ] 完整 RBAC/用户/审批流（当前只有可选单一 API Token + `x-agenthub-user` actor 调试头；发布/管理权限未分角色）。
 - [ ] SSRF 出站网络白名单/内网元数据地址拦截（连接 URL 目前只做语法/协议校验；部署时需配网络隔离）。
 - [ ] 运维化：结构化指标/健康详情、审计保留/脱敏策略、限流、备份/恢复、Docker/部署文档。
@@ -86,7 +86,7 @@ Phase 3 尚未完成：
 
 ## 追加：内置种子包与 Agent 搜索（2026-12-17）
 
-- [x] `seeds/` 内置 7 个示例配置包：`office-presentations`（PPT）、`office-spreadsheets`（Excel）、`office-documents`（Word）、`pdf-toolkit`、`skill-creator`、`web-ui-tester`、`bundle-reviewer`；来源为 ZCode 官方插件技能（Apache-2.0/MIT，保留 LICENSE/SOURCE 说明）与 AgentHUB 自建。
+- [x] `seeds/` 内置 8 个示例配置包：`office-presentations`（PPT）、`office-spreadsheets`（Excel）、`office-documents`（Word）、`pdf-toolkit`、`skill-creator`、`web-ui-tester`、`bundle-reviewer`；来源为 ZCode 官方插件技能（Apache-2.0/MIT，保留 LICENSE/SOURCE 说明）与 AgentHUB 自建。
 - [x] `HubService.seedBuiltins()`：启动时幂等导入并发布种子包（不覆盖已有 `name@version`）；`startServer` 默认自动执行。
 - [x] 搜索增强：`GET /api/v1/search?q=&tag=&status=&limit=`（别名 `GET /api/v1/packages/search`），匹配 name/title/tags/skills/whenToUse/description/prompts/source 并加权排序，支持中文短语 bigram 兜底；列表返回 whenToUse/prompts/skills/source/score。
 - [x] Web 工作台：配置包目录接入搜索、快捷关键词（PPT/Excel/PDF/Web 测试/配置包检查）与丰富结果卡片。
@@ -106,6 +106,17 @@ Phase 3 尚未完成：
 - [ ] 真实平台上的普通用户注册流程页面跳转（当前仅展示链接到平台首页）；平台侧“退出同时吊销平台 token”未做（只清本地会话）。
 - [ ] pi-web 侧内置 AgentHUB 搜索/发布入口（仍需在 pi-web 实施 BFF/UI）。
 - [ ] 发布链路下一步（设计见 `docs/06-mcp-and-apkg-publishing.md`）：AgentHUB MCP server（stdio→HTTP）、`agenthub-publisher` 发布 Skill/Agent、apkg release 管理员接口（调用 apkg-publisher serve，不暴露私钥）。
+
+## 2026-12-18 追加：HTTP MCP、share_file、两类 Agents 包、服务端 APKG 与多身份平台
+
+- [x] **多身份平台**（`src/auth/providers.ts`、`storage/store.ts`）：`AGENTHUB_AUTH_PROVIDERS(_FILE)` provider registry；`accounts` + `external_identities` 规范账号（不同平台相同数字 id 隔离）；显式多 provider `trustedAdmins` 默认 false（旧单平台 `default` 保持 true）；login/exchange 支持 `provider`/`X-Auth-Provider`；`/auth/identities|link|unlink` 绑定/解绑；`/auth/tokens` 个人访问令牌（`ahub_`，只存 hash，支持 Bearer 访问 API）；旧数据自动迁移。
+- [x] **两类 Agents 包**（`plain` / `apkg`）：包与版本带 `packageType`，同包类型锁定；明文 zip 可选 `packageType=apkg` 由服务端 `apkg-publisher pack` 加密，或直接上传 `.apkg`（仅读明文头）；APKG 版本不存明文、不提供文件预览（403 `encrypted_package`）、详情 `filesWithheld`、单包/多包/MCP 导出只给 `.apkg`；`data/apkg-artifacts/<sha256>.apkg` 不透明存储；`AGENTHUB_APKG_BIN/RECIPIENT/CUSTOMER/TOOL/TIMEOUT_MS`；`GET /api/v1/capabilities`。
+- [x] **HTTP MCP**（`src/mcp/server.ts`，`@modelcontextprotocol/sdk`）：`POST /mcp` 无状态 Streamable HTTP + JSON response；Bearer `ahub_` / 平台 `sk_`+`X-Auth-Provider` / `AGENTHUB_API_TOKEN`；10 个工具（whoami/search/list/get/validate/preview/publish/update meta/export/list mine）；错误结构化。
+- [x] **share_file 上传**（`src/mcp/share-fetch.ts`）：只接受 `AGENTHUB_SHARE_ORIGINS` 白名单 origin 下的 `/api/share/<token>`，不跟随重定向、20s/200MB、错误不泄露 token；MCP 工具不接受 base64/本地路径。
+- [x] **Web UI**：登录页多身份平台选择；发布页包类型选择 + APKG 选项 + .apkg 上传/预览提示；详情页加密包展示/隐藏文件并下载 `.apkg`；个人中心身份绑定与 MCP 令牌管理。
+- [x] **测试**：`test/multi-provider.test.ts`（多平台隔离/信任/绑定/令牌）、`test/mcp-apkg.test.ts`（MCP 工具/share_file 安全/pack-on-publish/直接 .apkg/禁明文导出/类型锁定）；共 45 测试 + typecheck 通过。
+- [x] 内置发布助手种子包 `seeds/agenthub-publisher/`（`agenthub-publish` SKILL.md：share_file → 工具校验/预览 → 用户确认 → 发布/加密包说明；种子共 8 个）。
+- [ ] WebUI 侧 BFF 自动注入 MCP 凭据尚未做；服务端 apkg-publisher 二进制已用临时身份实测 `pack`+`open` 往返一次，生产部署联调待做。
 
 ## Phase 4 — 远期（未开始）
 

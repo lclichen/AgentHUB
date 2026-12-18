@@ -2,7 +2,7 @@
 
 内部 **Agent 配置包枢纽 + Agent 接入验证工作台**。
 
-> 状态：**面向普通用户的 Agent 广场（2026-12-18）**：支持平台账号登录、浏览/搜索/下载/安装/收藏 Agent 配置包，登录用户可上传发布自己的配置包并管理展示信息；同时保留 Phase 1–3 的导入/连接/运行/测试/修复/审计管理台。Phase 4 与“pi-web 受限服务凭证”仍未实施，详见 [docs/04-roadmap.md](./docs/04-roadmap.md)。
+> 状态：**面向普通用户的 Agent 广场 + HTTP MCP 发布链路（2026-12-18）**：支持单/多独立身份平台登录与账号绑定、浏览/搜索/下载/安装/收藏 Agents 包；用户可发布普通明文 zip 或加密 APKG 包（服务端封装 `apkg-publisher`，加密包禁止明文导出）；HTTP MCP（`POST /mcp`）通过内置 `share_file` 链接校验/预览/发布；同时保留 Phase 1–3 的导入/连接/运行/测试/修复/审计管理台。Phase 4 与“pi-web 受限服务凭证”仍未实施，详见 [docs/04-roadmap.md](./docs/04-roadmap.md)。
 > 接手开发前请先读 [AGENTS.md](./AGENTS.md) 和 [docs/00-project-map.md](./docs/00-project-map.md)。
 
 ## 定位
@@ -40,15 +40,16 @@ AgentHUB 自身承担：
 - **Web 工作台**（`public/`：原生 HTML/CSS/JS，无构建步骤）
   - 配置包目录/详情/文件预览/校验/发布/导出/修复建议
   - 导入上传与预览、连接管理、运行与测试套件、事件日志、审计
+- **HTTP MCP + share_file 发布 + 两类 Agents 包 + 多身份平台（2026-12-18 追加）**：`POST /mcp`（官方 MCP SDK，Streamable HTTP 无状态）提供 10 个 `agenthub_*` 工具（搜索/详情/校验/预览/发布/改展示/导出/身份）；上传只用 pi-web `share_file` 生成的 `/api/share/<token>`（`AGENTHUB_SHARE_ORIGINS` 白名单、不跟随重定向、不泄露 token）；包分 `plain`（明文 zip）与 `apkg`（加密 APKG）两类：明文 zip 选 `packageType=apkg` 时由服务端完整版 `apkg-publisher pack` 加密（`AGENTHUB_APKG_BIN` + `AGENTHUB_APKG_RECIPIENT`，不碰私钥），也可直接上传 `.apkg`；APKG 包只存密文、不提供文件预览/明文导出，导出与多包导出只给 `.apkg`；多身份平台通过 `AGENTHUB_AUTH_PROVIDERS(_FILE)` 配置，`accounts`+`external_identities` 规范账号隔离归属、`trustedAdmins` 控制管理员信任、`/auth/link|unlink` 支持绑定同一人的多个平台账号、`/auth/tokens` 签发 MCP 个人访问令牌（只存 hash）。详见 `docs/05-webui-integration.md` §9 与 `docs/06-mcp-and-apkg-publishing.md` §9。
 - **普通用户广场与平台身份认证**：`POST /api/v1/auth/login` 服务端代理 Agent 平台（sandbox-platform）登录，`POST /api/v1/auth/exchange` 支持用平台 API Key（`sk_...`）直接换 AgentHUB 会话（供 WebUI BFF 免密接入），签发 HttpOnly 会话 cookie；首页/Agents包分类/搜索/详情、README 渲染、文件预览、下载统计、一键安装指引、喜欢/收藏；登录用户上传 zip 预览校验后发布、更新版本、编辑展示信息（名称占用与官方保留校验）；管理台保留连接/运行/测试/审计。
-- **内置种子配置包与搜索**：启动时自动从 `seeds/` 导入 7 个内置 Agent 配置包（PPT/Excel/Word/PDF 来自 ZCode 官方技能，另有 skill-creator、web-ui-tester、bundle-reviewer）；`GET /api/v1/search?q=...` 支持中英文排序检索（同时别名 `/api/v1/packages/search`），工作台带快捷搜索。
-- 43 个测试 + `tsc --noEmit` 通过；`main` 为 Phase 0 基线提交，`dev` 为当前开发分支。
+- **内置种子配置包与搜索**：启动时自动从 `seeds/` 导入 8 个内置 Agent 配置包（PPT/Excel/Word/PDF 来自 ZCode 官方技能，另有 skill-creator、web-ui-tester、bundle-reviewer）；`GET /api/v1/search?q=...` 支持中英文排序检索（同时别名 `/api/v1/packages/search`），工作台带快捷搜索。
+- 45 个测试 + `tsc --noEmit` 通过；`main` 为 Phase 0 基线提交，`dev` 为当前开发分支。
 
 **尚未实现 / 明确限制**：
 
 - Phase 4：多 WebUI 实例同步/离线镜像、A2A 连接器、OCI/签名/SBOM。
 - pi-web 侧受限服务凭证与测试工作区准备（需要用户批准修改 pi-web；当前用嵌入通道）。
-- git/URL 远程导入（当前仅目录与 zip）；marketplace 的服务端批量 API（CLI 已有）；`.apkg` 打包 CLI 集成（仅导出 zip）；完整 RBAC/多租户（当前可选单一 API Token）。
+- git/URL 远程导入（当前仅目录与 zip）；marketplace 的服务端批量 API（CLI 已有）；发布 Skill/发布 Agent 种子包（MCP 工具已就绪）；stdio MCP（按用户要求先做 HTTP）；完整 RBAC/多租户（当前按身份平台+`trustedAdmins`+可选服务 Token）。
 - 未对真实 pi-web 实例做端到端验证（连接器用模拟 pi-web HTTP 服务测试）；真实环境需用户提供测试 VM/URL 与 Key。
 
 ## 快速开始
@@ -69,8 +70,9 @@ npm run cli -- validate <outDir>
 AGENTHUB_MASTER_KEY="至少8位的随机串" AGENTHUB_PLATFORM_URL="http://127.0.0.1:3000" npm run serve
 # 本地只看界面可临时跳过登录（生产不要用）：
 #   AGENTHUB_AUTH_DISABLED=1 npm run serve
-# 其它环境变量见 .env.example（AGENTHUB_API_TOKEN / AGENTHUB_PLATFORM_PUBLIC_URL /
-#   AGENTHUB_IMPORT_ROOTS / AGENTHUB_COOKIE_SECURE 等）
+# 其它环境变量见 .env.example（AGENTHUB_AUTH_PROVIDERS_FILE / AGENTHUB_SHARE_ORIGINS /
+#   AGENTHUB_APKG_BIN / AGENTHUB_APKG_RECIPIENT / AGENTHUB_APKG_CUSTOMER /
+#   AGENTHUB_API_TOKEN / AGENTHUB_PLATFORM_PUBLIC_URL / AGENTHUB_IMPORT_ROOTS 等）
 ```
 
 注意：
@@ -92,7 +94,7 @@ AGENTHUB_MASTER_KEY="至少8位的随机串" AGENTHUB_PLATFORM_URL="http://127.0
 | [docs/03-agent-integration.md](./docs/03-agent-integration.md) | 接入 Agent WebUI：连接模型、pi-web 鉴权/调用流程、测试工作流与安全边界 |
 | [docs/04-roadmap.md](./docs/04-roadmap.md) | 阶段计划、完成状态、剩余任务 |
 | [docs/05-webui-integration.md](./docs/05-webui-integration.md) | **WebUI（pi-web）接入 AgentHUB 的说明**：拓扑、认证/权限、搜索与发布 API、BFF 代理示例、导入步骤与安全注意 |
-| [docs/06-mcp-and-apkg-publishing.md](./docs/06-mcp-and-apkg-publishing.md) | **MCP 服务 + 发布 Skill/Agent + apkg 融合设计（提案）**：工具清单、身份方案、apkg release 边界与分阶段计划 |
+| [docs/06-mcp-and-apkg-publishing.md](./docs/06-mcp-and-apkg-publishing.md) | **HTTP MCP + share_file + 两类 Agents 包 + apkg 融合**：最初提案 + 文末「已实现方案」 |
 | [docs/decisions/](./docs/decisions/) | 架构决策记录（ADR）与后续决策记录 |
 | [schemas/](./schemas/) | 雏形 JSON Schema（v4 草案、ImportReport、test spec） |
 
@@ -117,11 +119,18 @@ agenthub/
     connectors/              AgentConnector、PiWebConnector、FakeConnector
     tests/                   断言引擎、测试套件执行器
     services/hub.ts          业务编排（导入/包/连接/运行/测试/修复/审计）
+    auth/providers.ts        多身份平台 registry（trustedAdmins）
+    auth/platform-auth.ts    身份平台 HTTP 客户端（登录/API Key 校验）
+    apkg/apkg.ts             APKG2 明文头解析、选项校验、服务端 apkg-publisher pack 子进程
+    storage/apkg-artifacts.ts 不透明 .apkg 密文制品库
+    mcp/server.ts            HTTP MCP（/mcp）工具与鉴权
+    mcp/share-fetch.ts       share_file URL 白名单/防 SSRF 拉取
     server/app.ts            HTTP API + SSE + 静态工作台服务
-  seeds/                     内置种子配置包（7 个，含 ZCode 官方 Office/PDF 技能与自建检查助手）
-  src/auth/                  Agent 平台登录代理（sandbox-platform /api/v1/auth/*）
+  seeds/                     内置种子配置包（8 个，含 ZCode 官方 Office/PDF 技能、自建检查助手与 AgentHUB 发布助手）
+  src/auth/                  身份平台登录代理 + 多平台 registry（sandbox-platform /api/v1/auth/*）
+  src/apkg/                  APKG 头部解析、apkg-publisher 服务端打包封装
   src/categories.ts          应用分类与自动归类
-  test/                      node:test 测试（43 个）
+  test/                      node:test 测试（45 个）
 ```
 
 ## 相关项目（相对路径）

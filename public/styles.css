@@ -743,3 +743,23 @@ textarea { resize: vertical; line-height: 1.6; }
 @media (min-width: 721px) {
   .auth-area > a.btn-primary { display: none; }
 }
+
+/* publish package type + apkg options */
+.publish-type-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
+.type-option { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; cursor: pointer; background: var(--bg); transition: border-color .15s, box-shadow .15s; }
+.type-option.selected { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.type-option input { margin-top: 3px; }
+.type-option b { display: block; font-size: 14px; margin-bottom: 3px; }
+.type-option span { display: block; color: var(--text-muted); font-size: 12px; line-height: 1.45; }
+.apkg-options { margin-bottom: 14px; padding: 12px 14px; border: 1px dashed var(--border); border-radius: 12px; background: color-mix(in srgb, var(--accent) 5%, var(--bg)); }
+.apkg-options.hidden { display: none; }
+.apkg-options-title { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+.apkg-capability { font-size: 12px; color: var(--text-muted); margin-bottom: 10px; }
+.apkg-option-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 14px; font-size: 13px; }
+.apkg-option-grid label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.apkg-option-grid input[type="date"], .apkg-option-grid input[type="number"] { border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; background: var(--bg-panel); color: var(--text); font-size: 12px; }
+.me-tools-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin-top: 22px; }
+.identity-list, .token-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.identity-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
+.token-secret { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; padding: 8px 10px; background: var(--bg-panel); border-radius: 8px; overflow-wrap: anywhere; }
+@media (max-width: 720px) { .publish-type-row { grid-template-columns: 1fr; } }

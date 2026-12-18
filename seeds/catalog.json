@@ -5,5 +5,6 @@
   "pdf-toolkit": { "category": "office", "icon": "📄", "featured": true },
   "skill-creator": { "category": "dev", "icon": "🧩", "featured": false },
   "web-ui-tester": { "category": "testing", "icon": "🧪", "featured": false },
-  "bundle-reviewer": { "category": "dev", "icon": "🛡️", "featured": false }
+  "bundle-reviewer": { "category": "dev", "icon": "🛡️", "featured": false },
+  "agenthub-publisher": { "category": "dev", "icon": "📦", "featured": true }
 }

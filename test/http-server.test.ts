@@ -95,7 +95,7 @@ test("HTTP server exposes import, package, connection, run, SSE and export APIs"
   assert.equal(applied.status, 200, JSON.stringify(applied.body));
   assert.equal(applied.body.version.status, "published");
 
-  const packages = await jsonRequest(`${base}/api/v1/packages?q=http`);
+  const packages = await jsonRequest(`${base}/api/v1/packages?q=http-plugin`);
   assert.equal(packages.status, 200);
   assert.equal(packages.body.packages.length, 1);
   assert.equal(packages.body.packages[0].name, "http-plugin");

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 3,
+  "name": "agenthub-publisher",
+  "title": "Agents 包发布助手",
+  "description": "把当前项目或配置包通过内置 share_file 与 AgentHUB HTTP MCP 校验、预览、经用户确认后发布到 AgentHUB；支持普通明文 zip 与加密 APKG 包（发布后禁止明文导出）。",
+  "version": "1.0.0",
+  "channel": "stable",
+  "installTarget": "slot",
+  "tags": ["发布", "agenthub", "mcp", "apkg", "打包"],
+  "whenToUse": "用户要求把当前项目/配置包发布到 AgentHUB、更新已发布的 Agent，或生成加密 APKG 包发布时使用",
+  "prompts": [
+    "把当前项目做成一个 Agents 包，检查通过后发布到 AgentHUB",
+    "把我刚改好的配置包发布新版本到 AgentHUB",
+    "把这个配置包加密成 APKG 后发布到 AgentHUB（说明许可与是否硬化）"
+  ]
+}

@@ -15,7 +15,7 @@
    - 计划与下一步：`docs/04-roadmap.md`
 4. `docs/decisions/`：已定方向；推翻前先写明理由并新增 ADR。
 
-## 当前状态（2026-12-17，Phase 0–3 MVP）
+## 当前状态（2026-12-18，Phase 0–3 MVP + 用户广场 + HTTP MCP/APKG/多身份平台）
 
 - **Phase 0**：项目目录、交接文档、CLI 入站导入第一版。
 - **Phase 1**：目录/zip 输入（安全解包）、`claude-plugin` / `agent-skill` / `agents-md` / `mcp-config` / `mcp-registry` / `apm` / `internal-bundle` 适配器、Claude marketplace 本地批量导入（CLI）、确定性 bundle 校验器、非 SemVer 对齐、24+ 测试。
@@ -23,9 +23,10 @@
 - **Phase 3**：`PiWebConnector`（嵌入通道 MVP）+ `FakeConnector`；Run 编排、归一化事件、SSE 流与取消；Test Spec/断言/测试套件执行；Agent 修复建议与应用新版本；真实 pi-web 尚未验证（用模拟 pi-web HTTP 服务测试）。
 - **未实现**：Phase 4（多实例同步/离线镜像、A2A、OCI/签名/SBOM）；pi-web 受限服务凭证/测试工作区（需用户批准改 pi-web）；git/URL 远程导入；marketplace 服务端批量 API；`.apkg` CLI 集成；完整 RBAC（当前仅可选 `AGENTHUB_API_TOKEN`）；deep integration with real VM。
 - **git**：`main` = Phase 0 基线（`eb30d68`）；当前开发分支 `dev`。写操作只在 `agenthub` 本仓库内进行。
-- **内置种子包/搜索（2026-12-17 追加）**：`seeds/` 下 7 个内置 bundle（office-presentations/office-spreadsheets/office-documents/pdf-toolkit/skill-creator/web-ui-tester/bundle-reviewer），`startServer` 启动时调用 `hub.seedBuiltins()` 幂等导入并发布；`GET /api/v1/search?q=`（别名 `/api/v1/packages/search`）带权重排序与中文短语兜底；工作台配置包目录接入搜索。详见 `docs/05-webui-integration.md`。
+- **内置种子包/搜索（2026-12-17 追加）**：`seeds/` 下 8 个内置 bundle（office-presentations/office-spreadsheets/office-documents/pdf-toolkit/skill-creator/web-ui-tester/bundle-reviewer），`startServer` 启动时调用 `hub.seedBuiltins()` 幂等导入并发布；`GET /api/v1/search?q=`（别名 `/api/v1/packages/search`）带权重排序与中文短语兜底；工作台配置包目录接入搜索。详见 `docs/05-webui-integration.md`。
 - **面向普通用户的 Agent 广场与平台身份认证（2026-12-18）**：登录改为代理 sandbox-platform `/api/v1/auth/login`（`src/auth/platform-auth.ts`，`agenthub_sid` HttpOnly cookie + SQLite sessions）；首页/分类/搜索/详情/发布/个人中心/管理台重构（`public/`）；普通用户可上传 zip 预览校验后发布（名称官方/他人保护）、发布新版本、编辑展示信息（`package_meta`）、喜欢/收藏、安装计数；下载计数、README 渲染、文件预览；`seeds/catalog.json` 提供种子分类/图标/精选；新增 API：`/auth/config|login|me|logout`、`/categories`、`/publish/preview|publish`、`/packages/:name/meta|like`、`/packages/:name/versions/:version/install`、`/me/packages|likes`。
-- **测试**：`npm test` 43 项通过；`npm run typecheck` 通过。
+- **HTTP MCP + share_file + 两类包 + 多身份平台（2026-12-18 追加）**：`POST /mcp`（`src/mcp/server.ts`，`@modelcontextprotocol/sdk`，无状态 JSON response；鉴权支持个人访问令牌 `ahub_...`、平台 API Key+`X-Auth-Provider`、`AGENTHUB_API_TOKEN`）；工具 `agenthub_whoami/search_packages/list_categories/get_package/list_my_packages/validate_bundle/preview_publish/publish_package/update_package_meta/export_bundle`；上传只用 `share_file` 链接（`src/mcp/share-fetch.ts`，`AGENTHUB_SHARE_ORIGINS` 必填白名单、不跟随重定向、不泄露 token）；包类型 `plain`/`apkg`（`package_meta.package_type` + `package_versions.package_type/apkg_meta_json`）：明文 zip 可在 preview 选 `packageType=apkg` 由服务端 `apkg-publisher pack` 加密（`src/apkg/apkg.ts`，`AGENTHUB_APKG_BIN`/`AGENTHUB_APKG_RECIPIENT`/`AGENTHUB_APKG_CUSTOMER`/`AGENTHUB_APKG_TOOL`），也可直接上传 `.apkg`；APKG 版本不存明文、`files/*` 403、详情 `filesWithheld:true`、导出/多包导出只给 `.apkg`；多身份平台（`src/auth/providers.ts`，`AGENTHUB_AUTH_PROVIDERS(_FILE)`，`accounts`+`external_identities`，显式配置 provider 默认 `trustedAdmins:false`，`/auth/link|unlink` 绑定、`/auth/tokens` MCP 令牌；旧单平台= `id:"default"`+trustedAdmins:true，旧数据自动迁移）。详见 `docs/05` §9 / `docs/06` §9。
+- **测试**：`npm test` 45 项通过；`npm run typecheck` 通过。
 
 ## 常用命令
 
@@ -47,7 +48,7 @@ npm run cli -- serve [--port 8791] [--data ./data] [--host 127.0.0.1]
 
 - Node 22+；`npm test` 用 `node --experimental-strip-types --test`。
 - TS 使用 NodeNext + `allowImportingTsExtensions`，相对导入写 `.ts` 后缀；禁止 `enum`/装饰器等非可擦除语法（沿用 `--experimental-strip-types` 的约束）。
-- 不要新增运行时依赖前不说明理由；当前只有 `js-yaml`。
+- 运行依赖：`js-yaml`、`jszip`、`@modelcontextprotocol/sdk`、`zod`（MCP 官方 SDK 及其 schema 依赖）。新增依赖前说明理由。
 - 改动行为时同步更新 `docs/` 对应契约与 `docs/04-roadmap.md` 状态；新增关键决策加一个 `docs/decisions/000N-*.md`。
 
 ## 代码约定
@@ -71,9 +72,10 @@ npm run cli -- serve [--port 8791] [--data ./data] [--host 127.0.0.1]
 - `src/server/app.ts`：Node http 路由 + SSE + `public/` 静态文件；`startServer()` 返回 `{url, hub, close}` 并默认 `seedBuiltins()`（`seedBuiltins: false` 可关闭）。
 - `seeds/`：内置种子配置包源目录（直接被 `seedBuiltins` 读取）；来源/许可见 `seeds/SOURCES.md`；新增种子只需放一个规范 bundle 目录并确保确定性校验通过。
 - WebUI 对接：`docs/05-webui-integration.md`（搜索 API、Agent 平台身份认证、BFF 代理示例、导入步骤、网络拓扑）。
-- 身份认证：`src/auth/platform-auth.ts`；`/api/v1/auth/login`（账号密码）与 `/api/v1/auth/exchange`（平台 API Key→会话，供 WebUI BFF）；会话在 `sessions` 表；本地开发免登录用 `AGENTHUB_AUTH_DISABLED=1`（内置管理员 id=-1，**不是**官方 owner 0）。
+- 身份认证：`src/auth/platform-auth.ts` + `src/auth/providers.ts`；`/api/v1/auth/login`（账号密码）与 `/api/v1/auth/exchange`（平台 API Key→会话，供 WebUI BFF；多 provider 时带 `provider`/`X-Auth-Provider`）；`/auth/identities|link|unlink` 账号绑定；`/auth/tokens` 个人访问令牌；规范账号在 `accounts`/`external_identities`，会话在 `sessions` 表；本地开发免登录用 `AGENTHUB_AUTH_DISABLED=1`（内置管理员 id=-1，**不是**官方 owner 0）。
 - 展示元数据：`package_meta`（owner/category/icon/downloads/installs/likes/featured/title/description/tags overrides）与 `package_likes`；`seeds/catalog.json` 定义种子包的展示属性。
-- 用户发布：`POST /api/v1/publish/preview`（zip raw，暂存）→ `POST /api/v1/publish`（校验通过即 published；名称不可占用官方 `owner_id=0` 或他人包）；旧管理写接口需管理员。
+- 用户发布：`POST /api/v1/publish/preview`（zip 或 .apkg raw，暂存；可带 `packageType=plain|apkg` 与 apkg 打包选项）→ `POST /api/v1/publish`（async；校验通过即 published；名称不可占用官方 `owner_id=0` 或他人包；APKG 包禁止明文导出/预览，只存 `data/apkg-artifacts/`）；旧管理写接口需管理员。
+- MCP/APKG：`src/mcp/server.ts`（`POST /mcp`）、`src/mcp/share-fetch.ts`、`src/apkg/apkg.ts`、`src/storage/apkg-artifacts.ts`；`AGENTHUB_SHARE_ORIGINS` 必填才能用 share_file 上传；apkg 只调完整版二进制 `pack`，绝不调用/实现 `seal`/`open`/`identity` 或读私钥。
 
 ## 与相邻项目的边界（非常重要）
 
@@ -95,13 +97,13 @@ npm run cli -- serve [--port 8791] [--data ./data] [--host 127.0.0.1]
 - `.pi/mcp.json` 形状：`{ mcpServers: { <name>: { command|url|socket, args?, env?, headers?, transport?, … } } }`；server 名只接受字母数字 `_` `-`；pi-web 目前**不解析** Claude 的 `${CLAUDE_PLUGIN_ROOT}` 等变量 → 导入器只警告，不假装可用。
 - `.pi/prompts/*.md` 是斜杠命令模板，`.pi/skills/<name>/SKILL.md` 是技能，`.pi/agents/*.md` 是子智能体 Profile。
 - **pi-web 鉴权**：`/api/agent/*` 的 `requireUserIdentity` 接受 Web 会话 Cookie 或 `emba_` 嵌入令牌，**不接受平台 `sk_` 直连**。`POST /api/embed/auth` 可用 `sk_` + `projectId`（项目须绑定启用的嵌入产品且用户是成员；头 `X-Platform-API-Key: sk_...` 或 JSON body `apiKey`）换 `emba_`；嵌入产品默认拒绝 `set_tools` / `fork`，其余 `get_*` 与白名单命令可用。详见 `docs/03-agent-integration.md`。
-- **apkg**：`.apkg` v2 明文 header + X25519/HKDF/AES-GCM；AI 代理不接触密钥；`pack`/`seal`/`serve` 仅发布方完整版，客户运行版只有 `open`/`pyopen`/`identity show`。AgentHUB 处理明文 bundle；需要 `.apkg` 时交回 apkg-publisher 或 pi-web。
+- **apkg**：`.apkg` v2 明文 header + X25519/HKDF/AES-GCM；AI 代理不接触密钥；`pack`/`seal`/`serve` 仅发布方完整版，客户运行版只有 `open`/`pyopen`/`identity show`。AgentHUB 现在通过服务端完整版二进制只调用 `pack` 生成 `.apkg`（接收方公钥 JSON，不碰私钥），不调用 `open`/`seal`/`identity`；`.apkg` 对 AgentHUB 是不透明密文，只读明文 header。
 
 ## 下一步（按 `docs/04-roadmap.md`）
 
 1. **真实 pi-web 验证（最重要）**：在用户提供的测试 VM/pi-web 实例上配置嵌入产品 + 专用项目，验证 `PiWebConnector` 全链路（token 交换、SSE、取消、UI 请求策略），修复与真实事件/响应形状的差异。不要把真实 Key 写入测试或仓库。
 2. **pi-web 服务凭证路线**：向用户提出具体 pi-web 改造（scoped service token / 测试工作区准备 / 受控 bundleSelection）；获批后在 pi-web 独立分支/worktree 实施。
-3. **Phase 4 / 工程补齐**：git/URL 受控导入、marketplace 服务端批量 API、`.apkg` CLI 集成（`apkg-publisher pack`）、多实例同步/离线快照、A2A、OCI/签名/SBOM 评估。
+3. **Phase 4 / 工程补齐**：git/URL 受控导入、marketplace 服务端批量 API、发布 Skill/发布 Agent 种子包（基于已实现 HTTP MCP）、多实例同步/离线快照、A2A、OCI/签名/SBOM 评估。
 4. **安全/运维**：生产部署加固（反向代理/TLS/网络 ACL）、完整 RBAC/用户体系、审计保留/脱敏、限流/指标、大文件/并发边界测试。
 5. 保持 `npm run typecheck` + `npm test` 绿色；每个契约变化同步 docs 与 ADR。
 
