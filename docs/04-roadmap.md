@@ -119,6 +119,15 @@ Phase 3 尚未完成：
 - [x] 内置发布助手种子包 `seeds/agenthub-publisher/`（`agenthub-publish` SKILL.md：share_file → 工具校验/预览 → 用户确认 → 发布/加密包说明；种子共 8 个）。
 - [ ] WebUI 侧 BFF 自动注入 MCP 凭据尚未做；服务端 apkg-publisher 二进制已用临时身份实测 `pack`+`open` 往返一次，生产部署联调待做。
 
+## 2026-12-19 追加：官方已审核标记与 reviewed 直装/更新 feed
+
+- [x] **审核模型**：`package_reviews`（唯一 `package_name+version`，digest/status/reviewer/note/时间）；支持 `approved` / `rejected` / `revoked`；版本 digest 变化自动失效；包级 `reviewed` 要求最新 published 版本 approved 且 digest 匹配（发布新版本后需重新审核）。
+- [x] **管理 API/UI**：`GET /api/v1/reviews`、`POST /api/v1/packages/:name/versions/:version/review`（仅管理员，审计 `package.review.*`）；管理台「官方审核」页签；卡片/详情/版本徽标与列表筛选 `reviewed=1`。
+- [x] **WebUI 直装/更新 feed**：`GET /api/v1/reviewed/packages`、`/api/v1/reviewed/packages/:name`、`/api/v1/reviewed/packages/:name/export`（只提供最新已审核版本，plain `.zip` / apkg `.apkg`，带版本/摘要/导出 sha256/类型/审核时间响应头）；内置种子自动审核（可通过 catalog `reviewed:false` 关闭）。
+- [x] **修复**：`latestVersion()` 版本排序取反导致多版本包 latestVersion 选中最旧版本的问题（评论/已审核 feed 依赖最新版本）。
+- [x] **测试**：`test/reviews.test.ts`（种子自动审核、发布默认未审核、作者不可自审、管理员通过/拒绝/撤销/再通过、v2 发布退审、直装导出/头/摘要、APKG 不透明审核导出、审计）；共 46 测试 + typecheck 通过。
+- [ ] **pi-web 侧直装/更新**：按 `docs/05` §10 的 feed/export 契约实现 BFF/UI（无需管理员预先上传模板库），仍经过 pi-web 导入闸门与项目信任；本仓库未改 pi-web。
+
 ## Phase 4 — 远期（未开始）
 
 - [ ] 多 AgentHUB 实例同步/镜像与离线快照（2026-12-18 用户确认：后续 WebUI 与 AgentHUB 一一对应共同部署，跨 AgentHUB 内容同步以后再设计；只同步已发布版本/元数据，`.apkg` 不透明复制不解密，不同步 SQLite 数据目录/草稿/会话/审计）。

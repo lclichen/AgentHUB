@@ -15,6 +15,8 @@ import {
   type ImportRow,
   type PackageRow,
   type PackageType,
+  type ReviewRow,
+  type ReviewStatus,
   type RunEventRow,
   type RunRow,
   type TestResultRow,
@@ -219,7 +221,7 @@ function latestVersion(rows: VersionRow[]): VersionRow | null {
   if (rows.length === 0) return null;
   const published = rows.filter((row) => row.status === "published");
   const pool = published.length > 0 ? published : rows;
-  return [...pool].sort((a, b) => compareVersions(a.version, b.version))[0] ?? null;
+  return [...pool].sort((a, b) => compareVersions(b.version, a.version))[0] ?? null;
 }
 
 function textOf(content: string | Uint8Array): string {
@@ -883,6 +885,230 @@ export class HubService {
     return this.apkg.status();
   }
 
+  // ---------------------------------------------------------- reviews
+
+  /** Review is valid only while it approves the exact bytes of the currently published version. */
+  private isVersionReviewed(row: VersionRow): boolean {
+    if (row.status !== "published") return false;
+    const review = this.store.getReview(row.packageName, row.version);
+    return Boolean(review && review.status === "approved" && review.digest === row.digest);
+  }
+
+  private decoratedVersion(row: VersionRow): VersionRow & { reviewed: boolean; reviewedAt: string | null } {
+    const review = this.store.getReview(row.packageName, row.version);
+    const reviewed = Boolean(row.status === "published" && review && review.status === "approved" && review.digest === row.digest);
+    return { ...row, reviewed, reviewedAt: reviewed && review ? review.updatedAt : null };
+  }
+
+  private effectiveReviewState(row: VersionRow): {
+    reviewStatus: ReviewStatus | "unreviewed" | "stale";
+    review: ReviewRow | null;
+    reviewed: boolean;
+  } {
+    const review = this.store.getReview(row.packageName, row.version);
+    if (!review) return { reviewStatus: "unreviewed", review: null, reviewed: false };
+    if (review.digest !== row.digest) return { reviewStatus: "stale", review, reviewed: false };
+    return { reviewStatus: review.status, review, reviewed: this.isVersionReviewed(row) };
+  }
+
+  /** Admin-only: list all package versions together with their current review state. */
+  listReviews(filter: { status?: string } = {}): Array<Record<string, unknown>> {
+    const entries: Array<Record<string, unknown>> = [];
+    for (const row of this.store.listAllVersions()) {
+      const { reviewStatus, review, reviewed } = this.effectiveReviewState(row);
+      const meta = this.store.getPackageMeta(row.packageName);
+      const latest = latestVersion(this.store.listVersions(row.packageName));
+      entries.push({
+        packageName: row.packageName,
+        version: row.version,
+        title: row.title,
+        ownerName: meta?.ownerUsername ?? null,
+        ownerId: meta?.ownerId ?? null,
+        packageType: row.packageType,
+        digest: row.digest,
+        versionStatus: row.status,
+        reviewStatus,
+        reviewed,
+        latestPublished: latest?.version === row.version,
+        reviewer: review?.reviewer ?? null,
+        note: review?.note ?? null,
+        reviewedAt: reviewed ? review?.updatedAt ?? null : null,
+        updatedAt: review?.updatedAt ?? row.publishedAt ?? row.createdAt,
+      });
+    }
+    const wanted = typeof filter.status === "string" ? filter.status.trim() : "";
+    const filtered = wanted ? entries.filter((entry) => entry.reviewStatus === wanted) : entries;
+    return filtered.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  }
+
+  private reviewView(row: ReviewRow, version?: VersionRow): Record<string, unknown> {
+    const digestMatches = version ? version.digest === row.digest : undefined;
+    return {
+      packageName: row.packageName,
+      version: row.version,
+      digest: row.digest,
+      status: row.status,
+      reviewer: row.reviewer,
+      note: row.note,
+      createdAt: row.createdAt,
+      reviewedAt: row.updatedAt,
+      ...(version
+        ? { digestMatches, reviewed: Boolean(version.status === "published" && row.status === "approved" && digestMatches) }
+        : {}),
+    };
+  }
+
+  /** Admin-only: approve, reject or revoke a version review (bound to the exact artifact digest). */
+  reviewVersion(
+    name: string,
+    version: string,
+    input: Record<string, unknown>,
+    user: AuthUser | null | undefined,
+  ): Record<string, unknown> {
+    const actor = this.requireUser(user);
+    if (actor.role !== "admin") {
+      throw new ServiceError(403, "只有 AgentHUB 管理员可以审核配置包", { code: "forbidden" });
+    }
+    if (!isRecord(input)) throw badRequest("请求内容必须是 JSON 对象");
+    const decision = input.decision;
+    if (decision !== "approved" && decision !== "rejected" && decision !== "revoked") {
+      throw badRequest("decision 必须是 approved、rejected 或 revoked");
+    }
+    const row = this.requireVersion(name, version);
+    if (row.status !== "published" && decision !== "revoked") {
+      throw new ServiceError(409, "只能审核已发布的版本", { code: "version_not_published" });
+    }
+    let note: string | null = null;
+    if (input.note !== undefined && input.note !== null) {
+      if (typeof input.note !== "string") throw badRequest("note 必须是字符串");
+      note = input.note.trim().slice(0, 1000) || null;
+    }
+    const saved = this.store.setReview({
+      packageName: row.packageName,
+      version: row.version,
+      digest: row.digest,
+      status: decision,
+      reviewer: actor.username,
+      note,
+    });
+    this.store.recordAudit({
+      actor: actor.username,
+      action: `package.review.${decision}`,
+      targetType: "package",
+      targetId: `${row.packageName}@${row.version}`,
+      detail: { decision, digest: row.digest, packageType: row.packageType, ...(note ? { note } : {}) },
+    });
+    return {
+      review: this.reviewView(saved, row),
+      version: this.decoratedVersion(row),
+      package: this.getPackage(row.packageName, actor).package as Record<string, unknown>,
+    };
+  }
+
+  /** Latest published version that is currently officially reviewed, or 404. */
+  private reviewedRelease(name: string): { version: VersionRow; review: ReviewRow } {
+    const versions = this.store.listVersions(name);
+    if (versions.length === 0) throw new ServiceError(404, `package not found: ${name}`);
+    const latest = latestVersion(versions);
+    if (!latest || !this.isVersionReviewed(latest)) {
+      throw new ServiceError(404, "该 Agents 包当前没有官方已审核版本", { code: "not_reviewed" });
+    }
+    const review = this.store.getReview(name, latest.version);
+    if (!review) throw new ServiceError(404, "该 Agents 包当前没有官方已审核版本", { code: "not_reviewed" });
+    return { version: latest, review };
+  }
+
+  /** Reviewed feed for WebUI direct install/update: only packages whose latest published version is approved. */
+  getReviewedPackages(
+    query: { q?: string; tag?: string; category?: string; sort?: string; limit?: number } = {},
+  ): { total: number; limit: number; items: Array<Record<string, unknown>> } {
+    const all = this.listPackages({
+      q: query.q,
+      tag: query.tag,
+      category: query.category,
+      sort: query.sort,
+      status: "published",
+      reviewed: true,
+    });
+    const limitRaw = typeof query.limit === "number" ? query.limit : Number(query.limit ?? 50);
+    const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(1, Math.floor(limitRaw))) : 50;
+    const items = all.slice(0, limit).map((item) => this.decorateReviewedItem(item));
+    return { total: all.length, limit, items };
+  }
+
+  private decorateReviewedItem(item: Record<string, unknown>): Record<string, unknown> {
+    const name = String(item.name);
+    const version = String(item.latestVersion ?? "");
+    const row = version ? this.store.getVersion(name, version) : null;
+    const review = row ? this.store.getReview(name, row.version) : null;
+    return {
+      ...item,
+      reviewed: true,
+      reviewedVersion: version || null,
+      digest: row?.digest ?? null,
+      sha256: row?.digest ?? null,
+      reviewedAt: review?.updatedAt ?? null,
+      reviewedBy: review?.reviewer ?? null,
+      downloadUrl: `/api/v1/reviewed/packages/${encodeURIComponent(name)}/export`,
+      versionDownloadUrl: version
+        ? `/api/v1/packages/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/export`
+        : null,
+    };
+  }
+
+  getReviewedPackage(name: string, user?: AuthUser | null): Record<string, unknown> {
+    const { version, review } = this.reviewedRelease(name);
+    const { package: packageView } = this.getPackage(name, user);
+    const detail = this.getVersionDetail(name, version.version);
+    return {
+      package: packageView,
+      version: {
+        ...this.decorateReviewedItem({
+          name,
+          latestVersion: version.version,
+          packageType: version.packageType,
+        }),
+        ...this.decoratedVersion(version),
+        filesWithheld: detail.filesWithheld === true,
+        files: detail.files,
+        validation: detail.validation,
+        ...(detail.apkg ? { apkg: detail.apkg } : {}),
+      },
+      reviewedAt: review.updatedAt,
+      reviewedBy: review.reviewer,
+      digest: version.digest,
+      sha256: version.digest,
+      downloadUrl: `/api/v1/reviewed/packages/${encodeURIComponent(name)}/export`,
+    };
+  }
+
+  async exportReviewedPackage(
+    name: string,
+    actor: string,
+  ): Promise<{
+    filename: string;
+    buffer: Buffer;
+    packageName: string;
+    version: string;
+    packageType: PackageType;
+    digest: string;
+    exportSha256: string;
+    reviewedAt: string;
+  }> {
+    const { version, review } = this.reviewedRelease(name);
+    const artifact = await this.exportVersionZip(name, version.version, actor);
+    return {
+      filename: artifact.filename,
+      buffer: artifact.buffer,
+      packageName: version.packageName,
+      version: version.version,
+      packageType: version.packageType,
+      digest: version.digest,
+      exportSha256: sha256Hex(artifact.buffer),
+      reviewedAt: review.updatedAt,
+    };
+  }
+
   private packageTypeConflict(name: string, packageType: PackageType): { existingType: PackageType; requestedType: PackageType } | null {
     const meta = this.store.getPackageMeta(name);
     if (meta && meta.packageType !== packageType) {
@@ -1358,7 +1584,7 @@ export class HubService {
       targetId: `${pkg.name}@${pkg.version}`,
       detail: { importId, digest, category, icon, version: pkg.version, packageType },
     });
-    return { import: updatedImport, version, validation, package: this.getPackage(pkg.name, author).package as Record<string, unknown> };
+    return { import: updatedImport, version: this.decoratedVersion(version), validation, package: this.getPackage(pkg.name, author).package as Record<string, unknown> };
   }
 
   private publishOpaqueApkg(
@@ -1535,7 +1761,7 @@ export class HubService {
     });
     return {
       import: updatedImport,
-      version,
+      version: this.decoratedVersion(version),
       validation,
       package: this.getPackage(header.name, author).package as Record<string, unknown>,
     };
@@ -1794,7 +2020,7 @@ export class HubService {
     const skipped: string[] = [];
     const failed: Array<{ dir: string; error: string }> = [];
     if (!existsSync(this.builtinSeedsDir)) return { loaded, skipped, failed };
-    let seedCatalog: Record<string, { category?: string; icon?: string; featured?: boolean }> = {};
+    let seedCatalog: Record<string, { category?: string; icon?: string; featured?: boolean; reviewed?: boolean }> = {};
     const catalogPath = join(this.builtinSeedsDir, "catalog.json");
     if (existsSync(catalogPath)) {
       try {
@@ -1855,7 +2081,17 @@ export class HubService {
             featured: seedMeta.featured,
           });
         }
-        if (this.store.getVersion(pkg.name, pkg.version)) {
+        const existingSeedVersion = this.store.getVersion(pkg.name, pkg.version);
+        if (existingSeedVersion) {
+          if ((existingMeta?.ownerId === 0 || !existingMeta) && catalogEntry.reviewed !== false) {
+            this.store.ensureReviewApproved({
+              packageName: existingSeedVersion.packageName,
+              version: existingSeedVersion.version,
+              digest: existingSeedVersion.digest,
+              reviewer: "AgentHUB 官方",
+              note: "内置种子包自动审核",
+            });
+          }
           skipped.push(`${pkg.name}@${pkg.version}`);
           continue;
         }
@@ -1894,6 +2130,15 @@ export class HubService {
           createdAt: now,
           publishedAt: now,
         });
+        if (catalogEntry.reviewed !== false) {
+          this.store.ensureReviewApproved({
+            packageName: pkg.name,
+            version: pkg.version,
+            digest: artifact.digest,
+            reviewer: "AgentHUB 官方",
+            note: "内置种子包自动审核",
+          });
+        }
         loaded.push({ name: pkg.name, version: pkg.version, files: draft.files.length });
         this.store.recordAudit({
           actor,
@@ -1912,9 +2157,10 @@ export class HubService {
   // ----------------------------------------------------------- packages
 
   listPackages(
-    query: { q?: string; tag?: string; status?: string; category?: string; sort?: string } = {},
+    query: { q?: string; tag?: string; status?: string; category?: string; sort?: string; reviewed?: boolean | string } = {},
   ): Array<Record<string, unknown>> {
     const q = query.q?.trim();
+    const onlyReviewed = query.reviewed === true || query.reviewed === "1" || query.reviewed === "true";
     const all = this.store.listAllVersions();
     const scored: Array<{ score: number; hot: number; latestCreatedAt: string; item: Record<string, unknown> }> = [];
     for (const pkg of this.store.listPackages()) {
@@ -1930,6 +2176,8 @@ export class HubService {
         if (Array.isArray(manifestTags)) for (const tag of manifestTags) if (typeof tag === "string") tags.add(tag);
       }
       const latest = latestVersion(filtered);
+      const latestReviewed = Boolean(latest && this.isVersionReviewed(latest));
+      const latestReview = latestReviewed && latest ? this.store.getReview(latest.packageName, latest.version) : null;
       const latestManifest = latest?.manifest ?? {};
       const latestTags = latestManifest.tags;
       if (Array.isArray(latestTags)) for (const tag of latestTags) if (typeof tag === "string") tags.add(tag);
@@ -1975,6 +2223,7 @@ export class HubService {
       const effectiveTags = meta.tagsOverride ?? [...tags].sort();
       if (query.tag && !effectiveTags.includes(query.tag)) continue;
       if (query.category && meta.category !== query.category) continue;
+      if (onlyReviewed && !latestReviewed) continue;
       const fields = [
         { text: pkg.name, weight: 100 },
         { text: effectiveTitle, weight: 80 },
@@ -2017,6 +2266,9 @@ export class HubService {
           latestVersion: latest?.version ?? null,
           latestStatus: latest?.status ?? null,
           latestPackageType: latest?.packageType ?? "plain",
+          reviewed: latestReviewed,
+          reviewedVersion: latestReviewed && latest ? latest.version : null,
+          reviewedAt: latestReviewed && latestReview ? latestReview.updatedAt : null,
           versionCount: versions.length,
           createdAt: pkg.createdAt,
           updatedAt: pkg.updatedAt,
@@ -2029,6 +2281,7 @@ export class HubService {
               status: row.status,
               packageType: row.packageType,
               digest: row.digest,
+              reviewed: this.isVersionReviewed(row),
               createdAt: row.createdAt,
               publishedAt: row.publishedAt,
             })),
@@ -2060,6 +2313,7 @@ export class HubService {
     category?: string;
     sort?: string;
     limit?: number;
+    reviewed?: boolean | string;
   } = {}): {
     query: string;
     total: number;
@@ -2074,6 +2328,7 @@ export class HubService {
       status: query.status,
       category: query.category,
       sort: query.sort,
+      reviewed: query.reviewed,
     });
     return {
       query: (query.q ?? "").trim(),
@@ -2083,7 +2338,10 @@ export class HubService {
     };
   }
 
-  getPackage(name: string, user?: AuthUser | null): { package: PackageRow & Record<string, unknown>; versions: VersionRow[] } {
+  getPackage(name: string, user?: AuthUser | null): {
+    package: PackageRow & Record<string, unknown>;
+    versions: Array<VersionRow & { reviewed: boolean; reviewedAt: string | null }>;
+  } {
     const pkg = this.store.getPackage(name);
     const versions = this.store.listVersions(name);
     if (!pkg && versions.length === 0) throw new ServiceError(404, `package not found: ${name}`);
@@ -2097,6 +2355,8 @@ export class HubService {
     };
     const sorted = versions.slice().sort((a, b) => compareVersions(a.version, b.version));
     const latest = latestVersion(versions);
+    const latestReviewed = Boolean(latest && this.isVersionReviewed(latest));
+    const latestReview = latestReviewed && latest ? this.store.getReview(latest.packageName, latest.version) : null;
     const latestManifest = latest?.manifest ?? {};
     const tags = new Set<string>();
     for (const version of versions) {
@@ -2154,6 +2414,9 @@ export class HubService {
       packageType: latest?.packageType ?? meta.packageType,
       encrypted: (latest?.packageType ?? meta.packageType) === "apkg",
       latestVersion: latest?.version ?? null,
+      reviewed: latestReviewed,
+      reviewedVersion: latestReviewed && latest ? latest.version : null,
+      reviewedAt: latestReviewed && latestReview ? latestReview.updatedAt : null,
       featured: meta.featured,
       downloads: meta.downloads,
       installs: meta.installs,
@@ -2166,7 +2429,7 @@ export class HubService {
       liked: user ? this.store.isPackageLiked(pkgRow.name, user.id) : false,
       isOwner: user ? user.role === "admin" || meta.ownerId === user.id : false,
     };
-    return { package: packageView, versions: sorted };
+    return { package: packageView, versions: sorted.map((row) => this.decoratedVersion(row)) };
   }
 
   private requireVersion(name: string, version: string): VersionRow {
@@ -2202,16 +2465,17 @@ export class HubService {
   }
 
   getVersionDetail(name: string, version: string): {
-    version: VersionRow;
+    version: VersionRow & { reviewed: boolean; reviewedAt: string | null };
     files: string[];
     filesWithheld?: boolean;
     validation: BundleValidationReport;
     apkg?: Record<string, unknown> | null;
   } {
     const row = this.requireVersion(name, version);
+    const decorated = this.decoratedVersion(row);
     if (row.packageType === "apkg") {
       return {
-        version: row,
+        version: decorated,
         files: [],
         filesWithheld: true,
         validation: this.validationForVersion(row),
@@ -2220,7 +2484,7 @@ export class HubService {
     }
     const draft = this.artifacts.loadDraft(row.artifactRef);
     return {
-      version: row,
+      version: decorated,
       files: this.artifacts.listFiles(row.artifactRef),
       validation: validateBundleDraft(draft),
       apkg: null,

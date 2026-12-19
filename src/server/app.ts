@@ -100,6 +100,7 @@ function sendZip(
   res: ServerResponse,
   status: number,
   payload: { filename: string; buffer: Buffer },
+  extraHeaders: Record<string, string> = {},
 ): void {
   const isApkg = payload.filename.toLowerCase().endsWith(".apkg");
   res.writeHead(status, {
@@ -108,6 +109,7 @@ function sendZip(
     "Content-Disposition": `attachment; filename="${payload.filename.replace(/["\\]/g, "_")}"`,
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
+    ...extraHeaders,
   });
   res.end(payload.buffer);
 }
@@ -358,6 +360,7 @@ function buildRoutes(): Route[] {
         status: query.get("status") ?? undefined,
         category: query.get("category") ?? undefined,
         sort: query.get("sort") ?? undefined,
+        reviewed: query.get("reviewed") ?? undefined,
         limit: Number(query.get("limit") ?? 20),
       }),
     );
@@ -430,8 +433,48 @@ function buildRoutes(): Route[] {
         status: query.get("status") ?? undefined,
         category: query.get("category") ?? undefined,
         sort: query.get("sort") ?? undefined,
+        reviewed: query.get("reviewed") ?? undefined,
       }),
     });
+  });
+  // Reviewed ("官方已审核") feed for WebUI direct install / update. Only the
+  // latest published version counts, and the export is pinned to that digest.
+  add("GET", /^\/api\/v1\/reviewed\/packages$/, (req, res, _m, _a, hub, user) => {
+    const query = new URL(req.url ?? "/", "http://localhost").searchParams;
+    sendJson(
+      res,
+      200,
+      hub.getReviewedPackages({
+        q: query.get("q") ?? undefined,
+        tag: query.get("tag") ?? undefined,
+        category: query.get("category") ?? undefined,
+        sort: query.get("sort") ?? undefined,
+        limit: Number(query.get("limit") ?? 50),
+      }),
+    );
+  });
+  add("GET", /^\/api\/v1\/reviewed\/packages\/([^/]+)\/export$/, async (_req, res, match, actor, hub) => {
+    const artifact = await hub.exportReviewedPackage(decodeSegment(match[1]), actor);
+    sendZip(res, 200, artifact, {
+      "X-AgentHub-Version": artifact.version,
+      "X-AgentHub-Digest": artifact.digest,
+      "X-AgentHub-Export-Sha256": artifact.exportSha256,
+      "X-AgentHub-Package-Type": artifact.packageType,
+      "X-AgentHub-Reviewed-At": artifact.reviewedAt,
+    });
+  });
+  add("GET", /^\/api\/v1\/reviewed\/packages\/([^/]+)$/, (_req, res, match, _a, hub, user) => {
+    sendJson(res, 200, hub.getReviewedPackage(decodeSegment(match[1]), user));
+  });
+  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/review$/, async (req, res, match, _a, hub, user) => {
+    requireAdmin(hub, user);
+    const body = await readJson(req);
+    sendJson(res, 200, hub.reviewVersion(decodeSegment(match[1]), decodeSegment(match[2]), body, user));
+  });
+  add("GET", /^\/api\/v1\/reviews$/, (req, res, _m, _a, hub, user) => {
+    requireAdmin(hub, user);
+    const query = new URL(req.url ?? "/", "http://localhost").searchParams;
+    sendJson(res, 200, { reviews: hub.listReviews({ status: query.get("status") ?? undefined }) });
   });
   add("GET", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/files\/(.+)$/, (req, res, match, _a, hub) => {
     const name = decodeSegment(match[1]);

@@ -118,6 +118,18 @@ export type AuditRow = {
   outcome: string;
   detail: Record<string, unknown> | null;
 };
+export type ReviewStatus = "approved" | "rejected" | "revoked";
+export type ReviewRow = {
+  id: string;
+  packageName: string;
+  version: string;
+  digest: string;
+  status: ReviewStatus;
+  reviewer: string;
+  note: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
 export type PackageMetaRow = {
   packageName: string;
   ownerId: number;
@@ -364,6 +376,18 @@ export class HubStore {
         created_at TEXT NOT NULL,
         PRIMARY KEY (package_name, user_id)
       );
+      CREATE TABLE IF NOT EXISTS package_reviews (
+        id TEXT PRIMARY KEY,
+        package_name TEXT NOT NULL COLLATE NOCASE,
+        version TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        status TEXT NOT NULL,
+        reviewer TEXT NOT NULL,
+        note TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(package_name, version)
+      );
       CREATE TABLE IF NOT EXISTS sessions (
         sid_hash TEXT PRIMARY KEY,
         user_id INTEGER NOT NULL,
@@ -533,7 +557,17 @@ export class HubStore {
         packageType,
         apkgMeta ? JSON.stringify(apkgMeta) : null,
       );
+    this.invalidateStaleReview(row.packageName, row.version, row.digest);
     return this.getVersion(row.packageName, row.version)!;
+  }
+
+  /** A version whose artifact digest changed can no longer carry an approval for the old bytes. */
+  private invalidateStaleReview(packageName: string, version: string, digest: string): void {
+    const review = this.getReview(packageName, version);
+    if (!review || review.digest === digest || review.status === "revoked") return;
+    this.db
+      .prepare("UPDATE package_reviews SET status = 'revoked', note = ?, updated_at = ? WHERE package_name = ? AND version = ?")
+      .run("版本内容已变更，原审核自动失效", nowIso(), packageName, version);
   }
 
   private versionFromRow(raw: Record<string, unknown>): VersionRow {
@@ -1020,6 +1054,98 @@ export class HubStore {
     const next = { ...existing, ...patch };
     this.db.prepare("UPDATE fix_proposals SET status = ?, applied_version = ? WHERE id = ?").run(next.status, next.appliedVersion, id);
     return this.getFixProposal(id);
+  }
+
+  // -------------------------------------------------------------- reviews
+
+  private reviewFromRow(raw: Record<string, unknown>): ReviewRow {
+    return {
+      id: String(raw.id),
+      packageName: String(raw.package_name),
+      version: String(raw.version),
+      digest: String(raw.digest),
+      status: String(raw.status) as ReviewStatus,
+      reviewer: String(raw.reviewer),
+      note: typeof raw.note === "string" ? raw.note : null,
+      createdAt: String(raw.created_at),
+      updatedAt: String(raw.updated_at),
+    };
+  }
+
+  getReview(packageName: string, version: string): ReviewRow | null {
+    const row = this.db
+      .prepare("SELECT * FROM package_reviews WHERE package_name = ? AND version = ?")
+      .get(packageName, version) as Record<string, unknown> | undefined;
+    return row ? this.reviewFromRow(row) : null;
+  }
+
+  listReviews(packageName?: string): ReviewRow[] {
+    const rows = packageName
+      ? (this.db
+          .prepare("SELECT * FROM package_reviews WHERE package_name = ? ORDER BY updated_at DESC")
+          .all(packageName) as Record<string, unknown>[])
+      : (this.db.prepare("SELECT * FROM package_reviews ORDER BY updated_at DESC").all() as Record<string, unknown>[]);
+    return rows.map((row) => this.reviewFromRow(row));
+  }
+
+  setReview(input: {
+    packageName: string;
+    version: string;
+    digest: string;
+    status: ReviewStatus;
+    reviewer: string;
+    note?: string | null;
+  }): ReviewRow {
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO package_reviews(id, package_name, version, digest, status, reviewer, note, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(package_name, version) DO UPDATE SET
+           digest = excluded.digest, status = excluded.status, reviewer = excluded.reviewer,
+           note = excluded.note, updated_at = excluded.updated_at`,
+      )
+      .run(
+        randomUUID(),
+        input.packageName,
+        input.version,
+        input.digest,
+        input.status,
+        input.reviewer,
+        input.note ?? null,
+        now,
+        now,
+      );
+    return this.getReview(input.packageName, input.version)!;
+  }
+
+  /** Insert an initial approval only when no review decision exists yet (never overrides a revocation). */
+  ensureReviewApproved(input: {
+    packageName: string;
+    version: string;
+    digest: string;
+    reviewer: string;
+    note?: string | null;
+  }): ReviewRow {
+    const existing = this.getReview(input.packageName, input.version);
+    if (existing) return existing;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO package_reviews(id, package_name, version, digest, status, reviewer, note, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'approved', ?, ?, ?, ?)`,
+      )
+      .run(
+        randomUUID(),
+        input.packageName,
+        input.version,
+        input.digest,
+        input.reviewer,
+        input.note ?? null,
+        now,
+        now,
+      );
+    return this.getReview(input.packageName, input.version)!;
   }
 
   // ---------------------------------------------------------------- audit

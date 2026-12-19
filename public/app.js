@@ -341,6 +341,7 @@ function packageCard(pkg) {
           <div class="pkg-author">
             <span>${esc(ownerLabel(pkg))}</span>
             ${pkg.official ? `<span class="official-badge">官方</span>` : ""}
+            ${pkg.reviewed ? `<span class="reviewed-badge">✓ 官方已审核</span>` : ""}
             <span class="category-badge">${esc(pkg.categoryName || "效率通用")}</span>
           </div>
         </div>
@@ -388,7 +389,7 @@ async function renderHome() {
             <span class="pkg-icon cat-${esc(pkg.category || "productivity")}" style="width:38px;height:38px;border-radius:11px;font-size:19px">${esc(pkg.icon || "📦")}</span>
             <div>
               <div class="hero-card-title">${esc(pkg.title)}</div>
-              <div class="hero-card-sub">${esc(ownerLabel(pkg))} · ${esc(pkg.categoryName || "效率通用")}</div>
+              <div class="hero-card-sub">${esc(ownerLabel(pkg))} · ${esc(pkg.categoryName || "效率通用")}${pkg.reviewed ? " · ✓ 官方已审核" : ""}</div>
             </div>
           </div>
           <p>${esc(pkg.description || "")}</p>
@@ -504,10 +505,12 @@ async function loadPackages(params) {
   const view = $("#view");
   const q = params.get("q") || "";
   const category = params.get("category") || "";
+  const reviewed = params.get("reviewed") === "1";
   const sort = params.get("sort") || "recommended";
   const query = new URLSearchParams();
   if (q) query.set("q", q);
   if (category) query.set("category", category);
+  if (reviewed) query.set("reviewed", "1");
   query.set("sort", sort);
   query.set("status", "published");
   query.set("limit", "100");
@@ -526,6 +529,7 @@ async function loadPackages(params) {
       <div class="filter-bar">
         <div class="filter-pills">
           <a class="pill${category ? "" : " active"}" href="${listHref(params, { category: "" })}">全部</a>
+          <a class="pill${reviewed ? " active" : ""}" href="${listHref(params, { reviewed: reviewed ? "" : "1" })}">✓ 官方已审核</a>
           ${cats
             .map(
               (cat) =>
@@ -663,6 +667,7 @@ async function renderDetail(name, params) {
   const prompts = pkg.prompts || [];
   const files = isEncrypted ? [] : detail.files || [];
   const validation = detail.validation;
+  const isReviewed = Boolean(detail.version?.reviewed ?? selectedVersion.reviewed);
 
   view.innerHTML = `
     <div class="page-wrap">
@@ -677,11 +682,12 @@ async function renderDetail(name, params) {
             <div class="detail-hero-top">
               <span class="detail-icon cat-${esc(pkg.category || "productivity")}">${esc(pkg.icon || "📦")}</span>
               <div class="detail-head-info">
-                <h1>${esc(pkg.title)} ${pkg.official ? `<span class="official-badge">官方</span>` : ""}</h1>
+                <h1>${esc(pkg.title)} ${pkg.official ? `<span class="official-badge">官方</span>` : ""}${isReviewed ? `<span class="reviewed-badge">✓ 官方已审核</span>` : ""}</h1>
                 <div class="detail-meta-row">
                   <span class="category-badge">${esc(pkg.categoryName || "效率通用")}</span>
                   <span class="tag">v${esc(selectedVersion.version)}</span>
                   ${isEncrypted ? `<span class="tag">🔒 加密 APKG</span>` : `<span class="tag">明文 ZIP</span>`}
+                  ${isReviewed ? `<span class="tag">✓ 当前版本已审核</span>` : `<span class="tag">当前版本未审核</span>`}
                   <span class="muted small">由 ${esc(ownerLabel(pkg))} 分享 · ${formatDate(pkg.updatedAt)} 更新</span>
                 </div>
                 <p class="detail-desc">${esc(pkg.description || "")}</p>
@@ -765,6 +771,7 @@ async function renderDetail(name, params) {
               <div class="info-row"><span>分类</span><span>${esc(pkg.categoryName || "效率通用")}</span></div>
               <div class="info-row"><span>包名</span><span><code>${esc(pkg.name)}</code></span></div>
               <div class="info-row"><span>包类型</span><span>${isEncrypted ? "🔒 加密 APKG" : "明文 ZIP"}</span></div>
+              <div class="info-row"><span>审核状态</span><span>${isReviewed ? `✓ 官方已审核${detail.version?.reviewedAt ? `（${formatDate(detail.version.reviewedAt)}）` : ""}` : "最新发布版本未审核"}</span></div>
               <div class="info-row"><span>最新版本</span><span>${esc(latest?.version || "-")}</span></div>
               <div class="info-row"><span>更新时间</span><span>${formatDate(pkg.updatedAt)}</span></div>
               ${pkg.source?.uri ? `<div class="info-row"><span>来源</span><span>${esc(pkg.source.uri)}</span></div>` : ""}
@@ -779,7 +786,7 @@ async function renderDetail(name, params) {
                 .map(
                   (version) => `
                 <a class="version-row${version.version === selectedVersion.version ? " current" : ""}" href="#/p/${encodeURIComponent(name)}?version=${encodeURIComponent(version.version)}">
-                  <span><b>v${esc(version.version)}</b></span>
+                  <span><b>v${esc(version.version)}</b>${version.reviewed ? ` <span class="reviewed-badge small">✓ 已审核</span>` : ""}</span>
                   <span class="badge ${esc(version.status)}">${esc(version.status)}</span>
                 </a>`,
                 )
@@ -1424,7 +1431,7 @@ async function renderWorkspace(params) {
     view.innerHTML = `<div class="login-prompt"><div class="big-icon">🛠️</div><h2>管理台仅管理员可用</h2><p>请使用 Agent 平台管理员账号登录。</p><a class="btn btn-primary" href="#/">返回首页</a></div>`;
     return;
   }
-  const tab = ["imports", "connections", "runs", "audit"].includes(params.get("tab")) ? params.get("tab") : "imports";
+  const tab = ["imports", "reviews", "connections", "runs", "audit"].includes(params.get("tab")) ? params.get("tab") : "imports";
   state.workspaceTab = tab;
   view.innerHTML = `
     <div class="page-wrap">
@@ -1432,6 +1439,7 @@ async function renderWorkspace(params) {
       <div class="workspace-tabs">
         ${[
           ["imports", "导入包"],
+          ["reviews", "官方审核"],
           ["connections", "Agent 连接"],
           ["runs", "运行 / 测试"],
           ["audit", "审计日志"],
@@ -1443,6 +1451,7 @@ async function renderWorkspace(params) {
     </div>`;
   try {
     if (tab === "imports") await renderWorkspaceImports();
+    else if (tab === "reviews") await renderWorkspaceReviews();
     else if (tab === "connections") await renderWorkspaceConnections();
     else if (tab === "runs") await renderWorkspaceRuns();
     else await renderWorkspaceAudit();
@@ -1671,6 +1680,62 @@ async function showWorkspaceRun(runId) {
   } catch (error) {
     showError(error);
   }
+}
+
+async function renderWorkspaceReviews() {
+  const container = $("#workspace-content");
+  const payload = await api("/api/v1/reviews").catch(() => ({ reviews: [] }));
+  const reviews = payload.reviews || [];
+  const labels = { approved: "已审核", rejected: "已拒绝", revoked: "已撤销", unreviewed: "未审核", stale: "审核已失效" };
+  const badgeClass = (status) => (status === "approved" ? "published" : status === "unreviewed" ? "draft" : "deprecated");
+  container.innerHTML = `
+    <div class="workspace-card">
+      <h3>官方已审核管理（${reviews.length}）</h3>
+      <p class="muted small">审核绑定到具体版本的 sha256 摘要；同一版本内容变化会自动失效。只有<b>最新已发布版本</b>通过审核的 Agents 包才带「官方已审核」标记，并进入 WebUI 直装/更新 feed（<code>/api/v1/reviewed/packages</code>）。发布新版本后需要管理员重新审核。</p>
+      <div class="ws-list">
+        ${reviews.length
+          ? reviews
+              .map(
+                (row, index) => `<div class="ws-row" style="align-items:flex-start">
+                  <div class="main">
+                    <b>${esc(row.packageName)}@${esc(row.version)}</b>
+                    ${row.latestPublished ? `<span class="tag">最新发布</span>` : ""}
+                    ${row.packageType === "apkg" ? `<span class="tag">🔒 APKG</span>` : `<span class="tag">明文 ZIP</span>`}
+                    <br/>
+                    <span class="muted">${esc(row.title)} · 作者 ${esc(row.ownerName || "-")} · 摘要 <code>${esc(String(row.digest || "").slice(0, 12))}…</code>${row.reviewer ? ` · 审核人 ${esc(row.reviewer)}` : ""}${row.note ? ` · 备注 ${esc(row.note)}` : ""}</span>
+                    <div class="review-actions">
+                      <input class="review-note" data-review-note="${index}" type="text" maxlength="1000" placeholder="审核备注（可选）" />
+                      <button class="btn btn-primary btn-sm" type="button" data-review-index="${index}" data-decision="approved">通过审核</button>
+                      <button class="btn btn-sm" type="button" data-review-index="${index}" data-decision="rejected">拒绝</button>
+                      <button class="btn btn-sm" type="button" data-review-index="${index}" data-decision="revoked">撤销审核</button>
+                    </div>
+                  </div>
+                  <span class="badge ${badgeClass(row.reviewStatus)}">${esc(labels[row.reviewStatus] || row.reviewStatus)}</span>
+                </div>`,
+              )
+              .join("")
+          : `<span class="muted">暂无版本记录</span>`}
+      </div>
+    </div>`;
+  $$("[data-review-index]", container).forEach((button) =>
+    button.addEventListener("click", async () => {
+      const row = reviews[Number(button.dataset.reviewIndex)];
+      if (!row) return;
+      const noteInput = container.querySelector(`[data-review-note="${button.dataset.reviewIndex}"]`);
+      button.disabled = true;
+      try {
+        await api(`/api/v1/packages/${encodeURIComponent(row.packageName)}/versions/${encodeURIComponent(row.version)}/review`, {
+          method: "POST",
+          body: { decision: button.dataset.decision, note: noteInput?.value || undefined },
+        });
+        toast(button.dataset.decision === "approved" ? "已通过审核" : button.dataset.decision === "rejected" ? "已拒绝审核" : "已撤销审核");
+        await renderWorkspaceReviews();
+      } catch (error) {
+        showError(error);
+        button.disabled = false;
+      }
+    }),
+  );
 }
 
 async function renderWorkspaceAudit() {

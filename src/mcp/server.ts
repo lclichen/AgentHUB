@@ -284,6 +284,8 @@ export function createHubMcpServer(hub: HubService, user: AuthUser): McpServer {
             title: row.title,
             description: row.description,
             digest: row.digest,
+            reviewed: row.reviewed,
+            reviewedAt: row.reviewedAt,
             createdAt: row.createdAt,
             publishedAt: row.publishedAt,
           })),

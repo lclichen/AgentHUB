@@ -682,3 +682,47 @@ AgentHUB 支持同时接入多个独立的身份平台（例如不同服务器�
 - **一个 WebUI 对应一个 AgentHUB**（同机/同环境共同部署）：WebUI BFF 用当前用户的平台 API Key 调 `POST /api/v1/auth/exchange`（单平台可省略 `provider`）换会话；Agent 调 `/mcp` 用个人令牌或平台 API Key（单平台可省略 `X-Auth-Provider`）。用户身份即该 WebUI 的平台身份，无需账号绑定。
 - 每个 AgentHUB 独立维护自己的包、版本、统计、审计与 `data/`；不同 AgentHUB 之间暂不共享内容与用户。跨实例同步/镜像/离线快照留到 Phase 4 设计（优先只同步已发布版本与展示元数据，`.apkg` 作为不透明密文复制、不解密，不同步 SQLite 数据目录/草稿/会话/审计）。
 - 仅当确实需要“一个 AgentHUB 对应多个独立身份平台”时，使用 §9.1 的 `AGENTHUB_AUTH_PROVIDERS` 与账号绑定功能。
+
+
+---
+
+## 10. 官方已审核标记与 WebUI 直装/更新（2026-12-19）
+
+### 10.1 标记语义
+
+- 审核是**按版本摘要（digest）绑定**的，不是按包名绑定。`package_reviews(package_name, version, digest, status, reviewer, note, ...)`，状态 `approved` / `rejected` / `revoked`；无记录为 `unreviewed`。版本摘要变化时旧审核自动失效。
+- **包级 `reviewed: true` 的条件**：该包**最新已发布版本**为 `published` 且审核 `approved` 且审核摘要与版本摘要一致。
+  - 作者发布新版本后，新版本默认未审核 → 旧审核记录仍在但包立即 `reviewed:false` 并退出 reviewed feed，直到管理员批准新版本。
+  - 已有旧版本 `reviewed` 字段仍可单独为 true（按版本字段），但包级标记/直装 feed 按最新发布版本判断。
+- 公开包列表/搜索/详情/版本对象新增：
+  - package：`reviewed`、`reviewedVersion`（未审核为 null）、`reviewedAt`
+  - version：`reviewed`（仅 published + 摘要匹配 approved 才为 true）、`reviewedAt`
+  - 列表/搜索支持查询参数 `reviewed=1`（仅返回包级已审核）
+- 内置种子包启动时自动写入 approved 审核（审核人 `AgentHUB 官方`；`ensureReviewApproved` 不覆盖已有撤销）；`seeds/catalog.json` 条目可写 `"reviewed": false` 关闭自动审核。普通用户发布的新包默认未审核。
+- Web UI：卡片/详情/版本列表展示「✓ 官方已审核」；Agents 包列表新增「✓ 官方已审核」筛选；管理台新增「官方审核」页签（通过/拒绝/撤销 + 备注）。
+
+### 10.2 管理员审核 API
+
+- `GET /api/v1/reviews[?status=approved|rejected|revoked|unreviewed|stale]`（管理员）：返回所有版本的审核状态，含 `packageName/version/title/ownerName/packageType/digest/versionStatus/reviewStatus/reviewed/latestPublished/reviewer/note/updatedAt`。
+- `POST /api/v1/packages/:name/versions/:version/review`（管理员）body `{ decision: "approved" | "rejected" | "revoked", note? }`：
+  - 非管理员/作者本人返回 403；非 published 版本仅允许 `revoked`（否则 409 `version_not_published`）；非法 decision 返回 400。
+  - 审核快照当前版本 digest；审计记录 `package.review.approved|rejected|revoked`。
+  - 返回 `{ review, version, package }`（version/package 为最新审核状态视图）。
+- 普通用户仍可通过 `GET /api/v1/packages/:name` 等公开接口看到 `reviewed` 布尔值，但看不到管理员备注（备注仅在 admin `/reviews` 与审计里）。
+
+### 10.3 WebUI 直装/更新 feed（免管理员先拉取到平台管理中心）
+
+仅面向最新已审核版本：
+
+- `GET /api/v1/reviewed/packages?q=&category=&tag=&sort=&limit=` → `{ total, limit, items }`；每个 item 在普通包字段基础上增加 `reviewed:true`、`reviewedVersion`、`digest`、`sha256`、`reviewedAt`、`reviewedBy`、`downloadUrl`、`versionDownloadUrl`。
+- `GET /api/v1/reviewed/packages/:name` → `{ package, version, reviewedAt, reviewedBy, digest, sha256, downloadUrl }`；`version` 含版本详情（`files`、`filesWithheld`、`validation`、APKG 的 `apkg` 头信息）。未审核/已撤销/最新发布版本未审核返回 `404 { code: "not_reviewed" }`。
+- `GET /api/v1/reviewed/packages/:name/export` → 直接返回最新已审核版本产物：plain 为 `.zip`（`application/zip`），apkg 为 `.apkg`（`application/octet-stream`）；响应头：
+  - `X-AgentHub-Version`、`X-AgentHub-Digest`（版本规范摘要：apkg 即文件 sha256，plain 为 draft digest，不用于校验 zip 字节）、`X-AgentHub-Export-Sha256`（本次下载字节的 sha256，可用于校验下载完整性）、`X-AgentHub-Package-Type`、`X-AgentHub-Reviewed-At`。
+  - 导出同时记录下载计数与审计 `package.exported`。
+- 建议 WebUI 直装/更新流程：
+  1. 服务端调用 reviewed feed/detail（带 BFF 服务 token 或用户会话），把结果展示给用户并标「官方已审核」。
+  2. 下载 `downloadUrl`（或 export 接口），校验 `X-AgentHub-Export-Sha256` 与字节；APKG 还可校验 `X-AgentHub-Digest` 等于文件 sha256。
+  3. 走 pi-web 自己的导入/安装闸门（管理员/项目权限、路径/凭据/MCP/`.apkg` 许可校验、项目信任），不要因为来自 AgentHUB 跳过校验；安装后记录来源 `name@version`、digest 与 reviewedAt。
+  4. 更新检查：按包名请求 `/api/v1/reviewed/packages/:name`，若返回的 `version.version` 比已安装新且 digest 不同，提示/执行更新；若返回 404 `not_reviewed`（被撤销或新版本未审核），**停止自动更新**并保留已安装版本，可提示管理员。
+- 该 feed 只提供最新已审核版本，不需要管理员先把包上传到 pi-web 模板库；具体 pi-web 侧的直装/更新 API 与 UI 仍需 pi-web 仓库实现（本仓库未改 pi-web）。
+- 安全边界：reviewed 只代表 AgentHUB 管理员审核通过，不替代 pi-web 的导入校验；`.apkg` 仍不透明，AgentHUB 不读写私钥、不解密；feed/export 是否对匿名开放取决于是否配置 `AGENTHUB_API_TOKEN`（配置时与其它 `/api/v1/*` 一样需要 token 或会话）。
