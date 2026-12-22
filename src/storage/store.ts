@@ -1582,6 +1582,41 @@ export class HubStore {
       detail: row.detail_json ? parseJson<Record<string, unknown> | null>(row.detail_json, null) : null,
     }));
   }
+
+  pruneAudit(beforeIso: string): number {
+    const result = this.db.prepare("DELETE FROM audit_events WHERE at < ?").run(beforeIso);
+    return Number(result.changes ?? 0);
+  }
+
+  getAdminCounts(): {
+    packages: number;
+    versions: number;
+    publishedVersions: number;
+    imports: number;
+    accounts: number;
+    identities: number;
+    accessTokens: number;
+    connections: number;
+    runs: number;
+    audits: number;
+  } {
+    const count = (sql: string): number => {
+      const row = this.db.prepare(sql).get() as { n?: number } | undefined;
+      return Number(row?.n ?? 0);
+    };
+    return {
+      packages: count("SELECT COUNT(*) AS n FROM packages"),
+      versions: count("SELECT COUNT(*) AS n FROM package_versions"),
+      publishedVersions: count("SELECT COUNT(*) AS n FROM package_versions WHERE status = 'published'"),
+      imports: count("SELECT COUNT(*) AS n FROM imports"),
+      accounts: count("SELECT COUNT(*) AS n FROM accounts"),
+      identities: count("SELECT COUNT(*) AS n FROM external_identities"),
+      accessTokens: count("SELECT COUNT(*) AS n FROM access_tokens"),
+      connections: count("SELECT COUNT(*) AS n FROM connections"),
+      runs: count("SELECT COUNT(*) AS n FROM runs"),
+      audits: count("SELECT COUNT(*) AS n FROM audit_events"),
+    };
+  }
 }
 
 export { asRecord };

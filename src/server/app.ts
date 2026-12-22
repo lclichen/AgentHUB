@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,6 +30,8 @@ export interface RunningHubServer {
 const DEFAULT_MAX_JSON = 2 * 1024 * 1024;
 const DEFAULT_MAX_UPLOAD = 200 * 1024 * 1024;
 const PUBLIC_DIR = fileURLToPath(new URL("../../public/", import.meta.url));
+const SERVER_STARTED_AT = Date.now();
+export const AGENTHUB_VERSION = "0.3.0";
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -92,6 +95,35 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
     "Content-Length": Buffer.byteLength(text),
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
+  });
+  res.end(text);
+}
+
+function sendJsonWithEtag(
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  cacheControl = "private, no-cache",
+): void {
+  if (res.writableEnded) return;
+  const text = JSON.stringify(body);
+  const etag = `"${createHash("sha256").update(text).digest("hex").slice(0, 32)}"`;
+  const raw = req.headers["if-none-match"];
+  const candidates = typeof raw === "string" ? raw.split(",").map((value) => value.trim()) : [];
+  const matches = candidates.some((candidate) => candidate === "*" || candidate === etag || candidate === `W/${etag}`);
+  res.setHeader("ETag", etag);
+  res.setHeader("Cache-Control", cacheControl);
+  res.setHeader("Vary", "Authorization, Cookie");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  if (matches) {
+    res.writeHead(304);
+    res.end();
+    return;
+  }
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(text),
   });
   res.end(text);
 }
@@ -211,7 +243,13 @@ function buildRoutes(): Route[] {
   };
 
   add("GET", /^\/health$/, (_req, res) => {
-    sendJson(res, 200, { status: "ok", name: "agenthub", version: "0.2.0" });
+    sendJson(res, 200, {
+      status: "ok",
+      name: "agenthub",
+      version: AGENTHUB_VERSION,
+      uptimeSeconds: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
+      time: new Date().toISOString(),
+    });
   });
 
   // ---------------------------------------------------------------- auth
@@ -441,7 +479,8 @@ function buildRoutes(): Route[] {
   // latest published version counts, and the export is pinned to that digest.
   add("GET", /^\/api\/v1\/reviewed\/packages$/, (req, res, _m, _a, hub, user) => {
     const query = new URL(req.url ?? "/", "http://localhost").searchParams;
-    sendJson(
+    sendJsonWithEtag(
+      req,
       res,
       200,
       hub.getReviewedPackages({
@@ -463,8 +502,19 @@ function buildRoutes(): Route[] {
       "X-AgentHub-Reviewed-At": artifact.reviewedAt,
     });
   });
-  add("GET", /^\/api\/v1\/reviewed\/packages\/([^/]+)$/, (_req, res, match, _a, hub, user) => {
-    sendJson(res, 200, hub.getReviewedPackage(decodeSegment(match[1]), user));
+  add("GET", /^\/api\/v1\/reviewed\/packages\/([^/]+)$/, (req, res, match, _a, hub, user) => {
+    sendJsonWithEtag(req, res, 200, hub.getReviewedPackage(decodeSegment(match[1]), user));
+  });
+  add("POST", /^\/api\/v1\/reviewed\/packages\/([^/]+)\/install$/, async (req, res, match, _a, hub, user) => {
+    const body = await readJson(req);
+    sendJson(
+      res,
+      200,
+      hub.recordReviewedInstall(decodeSegment(match[1]), user, {
+        source: body.source,
+        fromVersion: body.fromVersion,
+      }),
+    );
   });
   add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/review$/, async (req, res, match, _a, hub, user) => {
     requireAdmin(hub, user);
@@ -497,8 +547,16 @@ function buildRoutes(): Route[] {
     hub.assertCanManagePackage(name, user);
     sendJson(res, 200, { version: hub.deprecateVersion(name, decodeSegment(match[2]), actor) });
   });
-  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/install$/, (_req, res, match, _a, hub, user) => {
-    sendJson(res, 200, hub.recordInstall(decodeSegment(match[1]), decodeSegment(match[2]), user));
+  add("POST", /^\/api\/v1\/packages\/([^/]+)\/versions\/([^/]+)\/install$/, async (req, res, match, _a, hub, user) => {
+    const body = await readJson(req);
+    sendJson(
+      res,
+      200,
+      hub.recordInstall(decodeSegment(match[1]), decodeSegment(match[2]), user, {
+        source: body.source,
+        fromVersion: body.fromVersion,
+      }),
+    );
   });
   add("PATCH", /^\/api\/v1\/packages\/([^/]+)\/meta$/, async (req, res, match, _a, hub, user) => {
     const body = await readJson(req);
@@ -707,6 +765,17 @@ function buildRoutes(): Route[] {
     const query = new URL(req.url ?? "/", "http://localhost").searchParams;
     const limit = Math.min(500, Math.max(1, Number(query.get("limit") ?? 100) || 100));
     sendJson(res, 200, { events: hub.listAudit(limit) });
+  });
+  add("GET", /^\/api\/v1\/admin\/status$/, (_req, res, _m, _a, hub, user) => {
+    requireAdmin(hub, user);
+    sendJson(
+      res,
+      200,
+      hub.getAdminStatus({
+        version: AGENTHUB_VERSION,
+        uptimeSeconds: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
+      }),
+    );
   });
 
   return routes;

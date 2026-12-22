@@ -164,7 +164,7 @@
 | 嵌入令牌/鉴权 | `pi-web-110/lib/web-session.ts`、`lib/embed-auth.ts`、`lib/embed-access.ts`、`lib/embed-agent-commands.ts`、`app/api/embed/auth/route.ts` |
 | `.apkg` 格式与密钥 | `apkg-publisher/format.go`、`publisher.go`、`README.md`、`docs/security-one-pager.zh.md` |
 | 平台 API/身份/容器 | `../../AgentSandbox/sandbox-platform/docs/API-REFERENCE.md`、`src/routes/`、`README.md` |
-| AgentHUB 自身契约 | `docs/01-architecture.md`、`docs/02-import-contract.md`、`docs/03-agent-integration.md` |
+| AgentHUB 自身契约 | `docs/01-architecture.md`、`docs/02-import-contract.md`、`docs/03-agent-integration.md`、`docs/05-webui-integration.md`、`docs/07-deployment.md` |
 
 ## 5. 陷阱与不变式（接手必看）
 

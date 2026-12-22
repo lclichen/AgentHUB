@@ -369,13 +369,15 @@ function renderCardGrid(items, emptyText = "暂无配置包") {
 async function renderHome() {
   const view = $("#view");
   view.innerHTML = `<div class="loading-block"><span class="spinner"></span> 正在加载 Agent 广场…</div>`;
-  const [recommendedPayload, newestPayload, categoryPayload] = await Promise.all([
+  const [recommendedPayload, newestPayload, categoryPayload, reviewedPayload] = await Promise.all([
     api("/api/v1/packages?status=published&sort=recommended"),
     api("/api/v1/packages?status=published&sort=new"),
     api("/api/v1/categories").catch(() => ({ categories: state.categories, total: 0 })),
+    api("/api/v1/reviewed/packages?limit=4&sort=recommended").catch(() => ({ items: [] })),
   ]);
   const all = recommendedPayload.packages || [];
   const newest = newestPayload.packages || [];
+  const reviewedItems = reviewedPayload.items || [];
   state.categories = categoryPayload.categories || state.categories;
   const featured = all.filter((pkg) => pkg.featured).slice(0, 3);
   const spotlight = (featured.length ? featured : all).slice(0, 3);
@@ -440,6 +442,14 @@ async function renderHome() {
       </div>
       <div class="grid feature-grid">${renderCardGrid(spotlight, "还没有精选 Agent")}</div>
     </section>
+
+    ${reviewedItems.length ? `<section class="section">
+      <div class="section-head">
+        <div><h2>✓ 官方已审核 · 可直接安装</h2><p>经过 AgentHUB 管理员审核的版本，可在 pi-web 中直接安装或更新，无需管理员先上传模板库。</p></div>
+        <a class="section-link" href="#/packages?reviewed=1">查看全部已审核 →</a>
+      </div>
+      <div class="grid card-grid">${renderCardGrid(reviewedItems, "暂无已审核 Agent")}</div>
+    </section>` : ""}
 
     <section class="section">
       <div class="section-head">
@@ -754,6 +764,7 @@ async function renderDetail(name, params) {
         <aside class="detail-side">
           <div class="side-card">
             <h3>安装使用</h3>
+            ${isReviewed ? `<div class="issue info" style="margin:0 0 10px">当前版本已通过官方审核：可在 pi-web 中直接安装或更新（仍需项目信任确认，并经过 pi-web 导入校验）。</div>` : ""}
             <ol class="install-steps">
               ${isEncrypted
                 ? `<li>点击「下载加密包 .apkg」保存文件（仅密文包，不提供明文导出）。</li><li>打开 pi-web → 设置 → Agents 管理 → 上传模板，选择 .apkg 文件。</li><li>在项目菜单「套用配置模板…」或新建项目时选择它；导入受许可约束。</li>`
@@ -1280,6 +1291,23 @@ async function renderMe(params) {
         <a class="me-tab${tab === "published" ? " active" : ""}" href="#/me?tab=published">我的发布（${mine.length}）</a>
         <a class="me-tab${tab === "likes" ? " active" : ""}" href="#/me?tab=likes">我的收藏（${likes.length}）</a>
       </div>
+      ${tab === "published" && mine.length ? `<section class="panel" style="margin-bottom:18px">
+        <div class="panel-head"><h2 class="panel-title">最新版本审核进度</h2><span class="muted small">官方已审核标记按版本摘要绑定；发布新版本后需要重新审核</span></div>
+        <div class="ws-list">
+          ${mine
+            .map((pkg) => {
+              const status = pkg.reviewStatus || "unreviewed";
+              const labels = { approved: "已审核", rejected: "已拒绝", revoked: "已撤销", unreviewed: "未审核", stale: "审核已失效" };
+              const badgeClass = status === "approved" ? "published" : status === "unreviewed" ? "draft" : "deprecated";
+              return `<div class="ws-row">
+                <div class="main"><b><a href="#/p/${encodeURIComponent(pkg.name)}">${esc(pkg.title || pkg.name)}</a></b> <span class="muted">v${esc(pkg.latestPublishedVersion || pkg.latestVersion || "-")}</span><br/>
+                <span class="muted small">${pkg.reviewed ? "当前版本符合直装/更新条件（可在 pi-web 中直接安装或更新）" : status === "approved" ? "已审核但当前最新版本状态需确认" : "通过管理员审核后将显示「官方已审核」并进入 WebUI 直装/更新 feed"}${pkg.reviewNote ? ` · 审核备注：${esc(pkg.reviewNote)}` : ""}${pkg.reviewUpdatedAt ? ` · ${formatDate(pkg.reviewUpdatedAt)}` : ""}</span></div>
+                <span class="badge ${badgeClass}">${esc(labels[status] || status)}</span>
+              </div>`;
+            })
+            .join("")}
+        </div>
+      </section>` : ""}
       <div class="grid card-grid">${renderCardGrid(items, tab === "likes" ? "还没有收藏喜欢的 Agent" : "你还没有发布过 Agent，去分享第一个吧")}</div>
 
       <div class="me-tools-grid">

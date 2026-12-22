@@ -726,3 +726,14 @@ AgentHUB 支持同时接入多个独立的身份平台（例如不同服务器�
   4. 更新检查：按包名请求 `/api/v1/reviewed/packages/:name`，若返回的 `version.version` 比已安装新且 digest 不同，提示/执行更新；若返回 404 `not_reviewed`（被撤销或新版本未审核），**停止自动更新**并保留已安装版本，可提示管理员。
 - 该 feed 只提供最新已审核版本，不需要管理员先把包上传到 pi-web 模板库；具体 pi-web 侧的直装/更新 API 与 UI 仍需 pi-web 仓库实现（本仓库未改 pi-web）。
 - 安全边界：reviewed 只代表 AgentHUB 管理员审核通过，不替代 pi-web 的导入校验；`.apkg` 仍不透明，AgentHUB 不读写私钥、不解密；feed/export 是否对匿名开放取决于是否配置 `AGENTHUB_API_TOKEN`（配置时与其它 `/api/v1/*` 一样需要 token 或会话）。
+
+### 10.4 轮询缓存、安装计数与运维接口（2026-12-22 追加）
+
+- **ETag / 304**：`GET /api/v1/reviewed/packages` 和 `GET /api/v1/reviewed/packages/:name` 返回 `ETag`（响应体 sha256 前 32 hex）与 `Cache-Control: private, no-cache`、`Vary: Authorization, Cookie`。WebUI 轮询更新时把上次 `ETag` 放进 `If-None-Match`，无变化返回 `304` 空响应体。reviewed 详情里的 `validation.checkedAt` 固定为版本发布时间，保证 ETag 稳定。
+- **直装/更新计数回写**：
+  - 新接口 `POST /api/v1/reviewed/packages/:name/install`（需登录/用户令牌或服务令牌）：对当前最新已审核版本计数；body 可选 `{ "source": "pi-web-direct", "fromVersion": "1.0.0" }`；路由先解析最新已审核版本（未审核/撤销 404 `not_reviewed`）。
+  - 既有 `POST /api/v1/packages/:name/versions/:version/install` 同样接受可选 body `{source, fromVersion}`，兼容旧调用。
+  - 返回新增 `version`、`digest`、`reviewed`、`reviewedAt`，并原样回显 `source`/`fromVersion`；审计 `package.installed` 的 detail 记录 `packageType/digest/reviewed/source/fromVersion`。建议 WebUI BFF 用当前用户身份（用户会话或用户令牌）调用，以便安装计数与审计归属到用户；服务令牌也可用但 actor 为 `service`。
+- **作者视角**：`GET /api/v1/me/packages` 的每个包额外返回 `latestPublishedVersion`、`reviewStatus`（`approved/rejected/revoked/unreviewed/stale`）、`reviewNote`、`reviewer`、`reviewedAt`、`reviewUpdatedAt`；个人中心新增「最新版本审核进度」列表显示状态与审核备注。
+- **健康/运维**：`GET /health` 返回 `version`（当前 `0.3.0`）、`uptimeSeconds`、`time`；管理员接口 `GET /api/v1/admin/status` 返回计数（packages/versions/imports/accounts/identities/tokens/connections/runs/audits）、审核状态计数、APKG 能力、认证 provider 摘要、share origins 数量、`auditRetentionDays`。环境变量 `AGENTHUB_AUDIT_RETENTION_DAYS` 设置启动时清理早于 N 天的审计事件。
+- **WebUI 前端**：首页新增「✓ 官方已审核 · 可直接安装」区块；详情页已审核版本显示可在 pi-web 直接安装/更新的提示；个人中心展示审核进度。部署与运维见 `docs/07-deployment.md`。

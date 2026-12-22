@@ -88,6 +88,8 @@ export interface HubServiceOptions {
   authProviders?: AuthProviderConfig[];
   /** Allowed WebUI origins for share_file URLs (defaults to AGENTHUB_SHARE_ORIGINS). */
   shareOrigins?: string[];
+  /** Delete audit events older than N days on startup (defaults to AGENTHUB_AUDIT_RETENTION_DAYS; 0/empty = keep forever). */
+  auditRetentionDays?: number;
   /** Override the apkg-publisher backend (tests / custom deployments). */
   apkgBackend?: ApkgBackend;
   apkgBinPath?: string;
@@ -274,6 +276,7 @@ export class HubService {
   private readonly platformApiKeyCache = new Map<string, { at: number; user: AuthUser }>();
   readonly apkgArtifacts: ApkgArtifactStore;
   readonly shareOrigins: string[];
+  private readonly auditRetentionDays: number;
   private readonly apkg: ApkgBackend;
 
   constructor(options: HubServiceOptions) {
@@ -296,6 +299,14 @@ export class HubService {
     this.stagingRoot = join(this.dataDir, "staging");
     mkdirSync(this.stagingRoot, { recursive: true });
     this.store = new HubStore(join(this.dataDir, "agenthub.db"));
+    const retentionRaw = options.auditRetentionDays ?? Number(process.env.AGENTHUB_AUDIT_RETENTION_DAYS ?? 0);
+    this.auditRetentionDays = Number.isFinite(retentionRaw) && retentionRaw > 0 ? Math.floor(retentionRaw) : 0;
+    if (this.auditRetentionDays > 0) {
+      const pruned = this.store.pruneAudit(
+        new Date(Date.now() - this.auditRetentionDays * 24 * 60 * 60 * 1000).toISOString(),
+      );
+      if (pruned > 0) console.log(`[agenthub] pruned ${pruned} audit event(s) older than ${this.auditRetentionDays} day(s)`);
+    }
     this.artifacts = new ArtifactStore(this.dataDir);
     this.apkgArtifacts = new ApkgArtifactStore(this.dataDir);
     this.shareOrigins = resolveShareOrigins(options.shareOrigins);
@@ -885,6 +896,42 @@ export class HubService {
     return this.apkg.status();
   }
 
+  getAdminStatus(meta: { version: string; uptimeSeconds: number }): Record<string, unknown> {
+    const reviewCounts: Record<string, number> = {
+      approved: 0,
+      rejected: 0,
+      revoked: 0,
+      unreviewed: 0,
+      stale: 0,
+    };
+    for (const row of this.store.listAllVersions()) {
+      const { reviewStatus } = this.effectiveReviewState(row);
+      reviewCounts[reviewStatus] = (reviewCounts[reviewStatus] ?? 0) + 1;
+    }
+    return {
+      service: {
+        name: "agenthub",
+        version: meta.version,
+        uptimeSeconds: meta.uptimeSeconds,
+      },
+      counts: this.store.getAdminCounts(),
+      reviews: reviewCounts,
+      apkg: this.getApkgCapabilities(),
+      auth: {
+        authDisabled: this.authDisabled,
+        providers: this.authProviders.map((provider) => ({
+          id: provider.id,
+          label: provider.label,
+          trustedAdmins: Boolean(provider.trustedAdmins),
+        })),
+      },
+      share: {
+        originsConfigured: this.shareOrigins.length,
+      },
+      auditRetentionDays: this.auditRetentionDays || null,
+    };
+  }
+
   // ---------------------------------------------------------- reviews
 
   /** Review is valid only while it approves the exact bytes of the currently published version. */
@@ -1071,7 +1118,11 @@ export class HubService {
         ...this.decoratedVersion(version),
         filesWithheld: detail.filesWithheld === true,
         files: detail.files,
-        validation: detail.validation,
+        validation: {
+          ...detail.validation,
+          // Keep reviewed-detail responses byte-stable for ETag/If-None-Match.
+          checkedAt: version.publishedAt ?? version.createdAt,
+        },
         ...(detail.apkg ? { apkg: detail.apkg } : {}),
       },
       reviewedAt: review.updatedAt,
@@ -1833,34 +1884,78 @@ export class HubService {
 
   myPackages(user: AuthUser | null | undefined): Array<Record<string, unknown>> {
     const author = this.requireUser(user);
-    return this.listPackages().filter((pkg) => {
-      const meta = this.store.getPackageMeta(String(pkg.name));
-      if (!meta) return false;
-      if (author.role === "admin") return true;
-      return meta.ownerId === author.id;
-    });
+    return this.listPackages()
+      .filter((pkg) => {
+        const meta = this.store.getPackageMeta(String(pkg.name));
+        if (!meta) return false;
+        if (author.role === "admin") return true;
+        return meta.ownerId === author.id;
+      })
+      .map((pkg) => {
+        const versions = this.store.listVersions(String(pkg.name));
+        const latest = latestVersion(versions);
+        const state = latest ? this.effectiveReviewState(latest) : null;
+        return {
+          ...pkg,
+          latestPublishedVersion: latest?.version ?? null,
+          reviewStatus: state?.reviewStatus ?? "unreviewed",
+          reviewNote: state?.review?.note ?? null,
+          reviewer: state?.review?.reviewer ?? null,
+          reviewedAt: state?.reviewed ? state.review?.updatedAt ?? null : null,
+          reviewUpdatedAt: state?.review?.updatedAt ?? null,
+        };
+      });
   }
 
   recordInstall(
     name: string,
     version: string,
     user: AuthUser | null | undefined,
-  ): { installs: number; downloadUrl: string; steps: string[]; packageType: PackageType } {
+    options: { source?: unknown; fromVersion?: unknown } = {},
+  ): {
+    installs: number;
+    downloadUrl: string;
+    steps: string[];
+    packageType: PackageType;
+    version: string;
+    digest: string;
+    reviewed: boolean;
+    reviewedAt: string | null;
+    source?: string;
+    fromVersion?: string;
+  } {
     const author = this.requireUser(user);
     const row = this.requireVersion(name, version);
+    const source = typeof options.source === "string" && options.source.trim() ? options.source.trim().slice(0, 64) : null;
+    const fromVersion =
+      typeof options.fromVersion === "string" && options.fromVersion.trim() ? options.fromVersion.trim().slice(0, 64) : null;
+    const reviewed = this.isVersionReviewed(row);
+    const review = this.store.getReview(row.packageName, row.version);
     const meta = this.store.incrementPackageStat(row.packageName, "installs", 1);
     this.store.recordAudit({
       actor: author.username,
       action: "package.installed",
       targetType: "package",
-      targetId: `${row.packageName}@${version}`,
-      detail: { packageType: row.packageType },
+      targetId: `${row.packageName}@${row.version}`,
+      detail: {
+        packageType: row.packageType,
+        digest: row.digest,
+        reviewed,
+        ...(source ? { source } : {}),
+        ...(fromVersion ? { fromVersion } : {}),
+      },
     });
     const apkg = row.packageType === "apkg";
     return {
       installs: meta.installs,
-      downloadUrl: `/api/v1/packages/${encodeURIComponent(row.packageName)}/versions/${encodeURIComponent(version)}/export`,
+      downloadUrl: `/api/v1/packages/${encodeURIComponent(row.packageName)}/versions/${encodeURIComponent(row.version)}/export`,
       packageType: row.packageType,
+      version: row.version,
+      digest: row.digest,
+      reviewed,
+      reviewedAt: reviewed && review ? review.updatedAt : null,
+      ...(source ? { source } : {}),
+      ...(fromVersion ? { fromVersion } : {}),
       steps: apkg
         ? [
             "点击「下载加密包」保存 .apkg 文件（仅提供密文包，不提供明文导出）。",
@@ -1873,6 +1968,16 @@ export class HubService {
             "在项目菜单选择「套用配置模板…」，或新建项目时选择该配置包即可使用。",
           ],
     };
+  }
+
+  /** Record an install of the latest officially reviewed release (WebUI direct install/update). */
+  recordReviewedInstall(
+    name: string,
+    user: AuthUser | null | undefined,
+    options: { source?: unknown; fromVersion?: unknown } = {},
+  ): ReturnType<HubService["recordInstall"]> {
+    const { version } = this.reviewedRelease(name);
+    return this.recordInstall(name, version.version, user, { ...options, source: options.source ?? "reviewed-feed" });
   }
 
   getImport(id: string): ImportRow {

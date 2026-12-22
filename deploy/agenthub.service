@@ -1,0 +1,22 @@
+[Unit]
+Description=AgentHUB — Agent package registry and HTTP MCP service
+Documentation=file:/opt/agenthub/docs/07-deployment.md
+After=network.target
+
+[Service]
+Type=simple
+User=agenthub
+Group=agenthub
+WorkingDirectory=/opt/agenthub
+EnvironmentFile=/etc/agenthub/agenthub.env
+ExecStart=/opt/node/bin/node --experimental-strip-types --no-warnings=ExperimentalWarning src/cli.ts serve
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/lib/agenthub /var/log/agenthub
+
+[Install]
+WantedBy=multi-user.target

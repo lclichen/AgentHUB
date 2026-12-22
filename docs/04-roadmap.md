@@ -128,6 +128,15 @@ Phase 3 尚未完成：
 - [x] **测试**：`test/reviews.test.ts`（种子自动审核、发布默认未审核、作者不可自审、管理员通过/拒绝/撤销/再通过、v2 发布退审、直装导出/头/摘要、APKG 不透明审核导出、审计）；共 46 测试 + typecheck 通过。
 - [ ] **pi-web 侧直装/更新**：按 `docs/05` §10 的 feed/export 契约实现 BFF/UI（无需管理员预先上传模板库），仍经过 pi-web 导入闸门与项目信任；本仓库未改 pi-web。
 
+## 2026-12-22 追加：直装联动、作者审核进度、运维与部署文档（0.3.0）
+
+- [x] **reviewed feed ETag**：`GET /api/v1/reviewed/packages` 与 `/api/v1/reviewed/packages/:name` 返回 ETag + `Cache-Control: private, no-cache` + `Vary: Authorization, Cookie`，支持 `If-None-Match` → 304；详情 validation.checkedAt 固定为版本发布时间保持响应稳定。
+- [x] **直装/更新计数回写**：`POST /api/v1/reviewed/packages/:name/install`（可选 `{source, fromVersion}`；需登录/令牌）；既有 `/api/v1/packages/:name/versions/:version/install` 接受可选 body；返回 version/digest/reviewed/reviewedAt 并记录审计 detail。WebUI 侧可在直装/更新完成后调用（仍需 pi-web 侧接线）。
+- [x] **作者中心**：`GET /api/v1/me/packages` 增加 `latestPublishedVersion/reviewStatus/reviewNote/reviewer/reviewedAt/reviewUpdatedAt`；个人中心「最新版本审核进度」展示审核状态与备注；首页新增「官方已审核 · 可直接安装」区块；详情页已审核版本提示可在 pi-web 直装/更新。
+- [x] **运维/安全基础**：`/health` 增加 version/uptimeSeconds/time；新增管理员 `GET /api/v1/admin/status`；`AGENTHUB_AUDIT_RETENTION_DAYS` 启动清理过期审计；新增 `docs/07-deployment.md`（同机拓扑、systemd、APKG 单接收方运营、备份恢复、升级、WebUI 对接清单）与 `deploy/agenthub.service`；版本号升至 `0.3.0`。
+- [x] **测试**：`test/ops.test.ts`（health/admin status/审计保留清理）+ `test/reviews.test.ts` 扩展（ETag 304、reviewed install 计数/审计、作者审核字段）；共 47 测试 + typecheck 通过。
+- [ ] **真实环境部署与闭环验收**：按 `docs/07-deployment.md` 部署到 rocky（同机 AgentHUB + 正式单接收方 APKG 公钥/运行版 + pi-web 配置）；WebUI 直装计数回写与 `pi-web-agenthub` 未提交更新待 pi-web 侧接线/提交部署。`.apkg` 用户明确当前只做单接收方，多接收方不做。
+
 ## Phase 4 — 远期（未开始）
 
 - [ ] 多 AgentHUB 实例同步/镜像与离线快照（2026-12-18 用户确认：后续 WebUI 与 AgentHUB 一一对应共同部署，跨 AgentHUB 内容同步以后再设计；只同步已发布版本/元数据，`.apkg` 不透明复制不解密，不同步 SQLite 数据目录/草稿/会话/审计）。

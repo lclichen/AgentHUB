@@ -11,6 +11,8 @@
 3. 当前要改的部分：
    - 导入/格式：`docs/02-import-contract.md`
    - Agent WebUI 接入/测试：`docs/03-agent-integration.md`
+   - WebUI 对接契约：`docs/05-webui-integration.md`（§9 HTTP MCP/APKG/多身份，§10 官方审核/直装）
+   - 生产部署与运维：`docs/07-deployment.md`、`deploy/agenthub.service`
    - 架构/API/数据模型：`docs/01-architecture.md`
    - 计划与下一步：`docs/04-roadmap.md`
 4. `docs/decisions/`：已定方向；推翻前先写明理由并新增 ADR。
@@ -21,14 +23,15 @@
 - **Phase 1**：目录/zip 输入（安全解包）、`claude-plugin` / `agent-skill` / `agents-md` / `mcp-config` / `mcp-registry` / `apm` / `internal-bundle` 适配器、Claude marketplace 本地批量导入（CLI）、确定性 bundle 校验器、非 SemVer 对齐、24+ 测试。
 - **Phase 2**：SQLite 存储（`node:sqlite`）、内容寻址制品库、Secret Vault（AES-256-GCM，`AGENTHUB_MASTER_KEY`）、HTTP API（导入/包目录/版本/文件/校验/发布/导出、连接 CRUD/测试、审计）、静态 Web 工作台（`public/`）。
 - **Phase 3**：`PiWebConnector`（嵌入通道 MVP）+ `FakeConnector`；Run 编排、归一化事件、SSE 流与取消；Test Spec/断言/测试套件执行；Agent 修复建议与应用新版本；真实 pi-web 尚未验证（用模拟 pi-web HTTP 服务测试）。
-- **未实现**：Phase 4（多实例同步/离线镜像、A2A、OCI/签名/SBOM）；pi-web 受限服务凭证/测试工作区（需用户批准改 pi-web）；git/URL 远程导入；marketplace 服务端批量 API；`.apkg` CLI 集成；完整 RBAC（当前仅可选 `AGENTHUB_API_TOKEN`）；deep integration with real VM。
+- **未实现/待办**：Phase 4（多实例同步/离线镜像、A2A、OCI/签名/SBOM）；pi-web 受限服务凭证/测试工作区；git/URL 远程导入；marketplace 服务端批量 API；完整 RBAC；真实环境部署与闭环验收（见 `docs/07-deployment.md`）。
 - **git**：`main` = Phase 0 基线（`eb30d68`）；当前开发分支 `dev`。写操作只在 `agenthub` 本仓库内进行。
 - **内置种子包/搜索（2026-12-17 追加）**：`seeds/` 下 8 个内置 bundle（office-presentations/office-spreadsheets/office-documents/pdf-toolkit/skill-creator/web-ui-tester/bundle-reviewer），`startServer` 启动时调用 `hub.seedBuiltins()` 幂等导入并发布；`GET /api/v1/search?q=`（别名 `/api/v1/packages/search`）带权重排序与中文短语兜底；工作台配置包目录接入搜索。详见 `docs/05-webui-integration.md`。
 - **面向普通用户的 Agent 广场与平台身份认证（2026-12-18）**：登录改为代理 sandbox-platform `/api/v1/auth/login`（`src/auth/platform-auth.ts`，`agenthub_sid` HttpOnly cookie + SQLite sessions）；首页/分类/搜索/详情/发布/个人中心/管理台重构（`public/`）；普通用户可上传 zip 预览校验后发布（名称官方/他人保护）、发布新版本、编辑展示信息（`package_meta`）、喜欢/收藏、安装计数；下载计数、README 渲染、文件预览；`seeds/catalog.json` 提供种子分类/图标/精选；新增 API：`/auth/config|login|me|logout`、`/categories`、`/publish/preview|publish`、`/packages/:name/meta|like`、`/packages/:name/versions/:version/install`、`/me/packages|likes`。
 - **HTTP MCP + share_file + 两类包 + 多身份平台（2026-12-18 追加）**：`POST /mcp`（`src/mcp/server.ts`，`@modelcontextprotocol/sdk`，无状态 JSON response；鉴权支持个人访问令牌 `ahub_...`、平台 API Key+`X-Auth-Provider`、`AGENTHUB_API_TOKEN`）；工具 `agenthub_whoami/search_packages/list_categories/get_package/list_my_packages/validate_bundle/preview_publish/publish_package/update_package_meta/export_bundle`；上传只用 `share_file` 链接（`src/mcp/share-fetch.ts`，`AGENTHUB_SHARE_ORIGINS` 必填白名单、不跟随重定向、不泄露 token）；包类型 `plain`/`apkg`（`package_meta.package_type` + `package_versions.package_type/apkg_meta_json`）：明文 zip 可在 preview 选 `packageType=apkg` 由服务端 `apkg-publisher pack` 加密（`src/apkg/apkg.ts`，`AGENTHUB_APKG_BIN`/`AGENTHUB_APKG_RECIPIENT`/`AGENTHUB_APKG_CUSTOMER`/`AGENTHUB_APKG_TOOL`），也可直接上传 `.apkg`；APKG 版本不存明文、`files/*` 403、详情 `filesWithheld:true`、导出/多包导出只给 `.apkg`；多身份平台（`src/auth/providers.ts`，`AGENTHUB_AUTH_PROVIDERS(_FILE)`，`accounts`+`external_identities`，显式配置 provider 默认 `trustedAdmins:false`，`/auth/link|unlink` 绑定、`/auth/tokens` MCP 令牌；旧单平台= `id:"default"`+trustedAdmins:true，旧数据自动迁移）。详见 `docs/05` §9 / `docs/06` §9。
 - **部署拓扑（2026-12-18 用户确认）**：默认一个 WebUI ↔ 一个 AgentHUB 共同部署、复用平台身份（单 provider）；多身份平台/账号绑定为可选兼容；跨 AgentHUB 内容同步后置 Phase 4（`docs/decisions/0004-one-hub-per-webui.md`）。
 - **官方已审核（2026-12-19）**：`package_reviews`（按 `package_name+version` 唯一，存 digest/status/reviewer/note）与 `GET /api/v1/reviews`、`POST /api/v1/packages/:name/versions/:version/review`（仅 admin；approved/rejected/revoked）；包级 `reviewed` 仅当最新 published 版本 approved 且 digest 匹配；`GET /api/v1/reviewed/packages[/:name[/export]]` 提供 WebUI 直装/更新 feed（export 带 `X-AgentHub-Version/Digest/Export-Sha256/Package-Type/Reviewed-At`）；内置种子自动 approved（`ensureReviewApproved` 不覆盖撤销）；`seeds/catalog.json` 可 `reviewed:false` 关闭；公开列表/搜索/版本带 `reviewed`，支持 `reviewed=1`；管理台「官方审核」页签。详见 `docs/05` §10、`docs/decisions/0005-official-review-trust.md`。
-- **测试**：`npm test` 46 项通过；`npm run typecheck` 通过。
+- **运维与直装联动（2026-12-22，0.3.0）**：reviewed feed/detail 带 `ETag`/`If-None-Match`→304（`sendJsonWithEtag`；详情 `validation.checkedAt` 固定为发布时间保证稳定）；`POST /api/v1/reviewed/packages/:name/install` 与既有 `/install` 接受 `{source, fromVersion}` 并回写安装计数/审计 detail；`GET /api/v1/me/packages` 带 `latestPublishedVersion/reviewStatus/reviewNote/reviewer/reviewedAt/reviewUpdatedAt`；`/health` 带 `version`/`uptimeSeconds`/`time`；管理员 `GET /api/v1/admin/status`；`AGENTHUB_AUDIT_RETENTION_DAYS` 启动清理旧审计（`store.pruneAudit`）；Web 首页 reviewed 区块/个人中心审核进度/详情直装提示；部署说明 `docs/07-deployment.md` + `deploy/agenthub.service`。`.apkg` 目前仅单接收方。
+- **测试**：`npm test` 47 项通过；`npm run typecheck` 通过。
 
 ## 常用命令
 
@@ -75,7 +78,7 @@ npm run cli -- serve [--port 8791] [--data ./data] [--host 127.0.0.1]
 - `seeds/`：内置种子配置包源目录（直接被 `seedBuiltins` 读取）；来源/许可见 `seeds/SOURCES.md`；新增种子只需放一个规范 bundle 目录并确保确定性校验通过。
 - WebUI 对接：`docs/05-webui-integration.md`（搜索 API、Agent 平台身份认证、BFF 代理示例、导入步骤、网络拓扑）。
 - 身份认证：`src/auth/platform-auth.ts` + `src/auth/providers.ts`；`/api/v1/auth/login`（账号密码）与 `/api/v1/auth/exchange`（平台 API Key→会话，供 WebUI BFF；多 provider 时带 `provider`/`X-Auth-Provider`）；`/auth/identities|link|unlink` 账号绑定；`/auth/tokens` 个人访问令牌；规范账号在 `accounts`/`external_identities`，会话在 `sessions` 表；本地开发免登录用 `AGENTHUB_AUTH_DISABLED=1`（内置管理员 id=-1，**不是**官方 owner 0）。
-- 展示元数据：`package_meta`（owner/category/icon/downloads/installs/likes/featured/title/description/tags overrides）、`package_likes` 与 `package_reviews`（官方审核，按版本+digest）；`seeds/catalog.json` 定义种子包的展示属性与是否自动审核。
+- 展示元数据：`package_meta`（owner/category/icon/downloads/installs/likes/featured/title/description/tags overrides）、`package_likes` 与 `package_reviews`（官方审核，按版本+digest）；`seeds/catalog.json` 定义种子包的展示属性与是否自动审核。运维：`GET /health`、`GET /api/v1/admin/status`、`AGENTHUB_AUDIT_RETENTION_DAYS`、`docs/07-deployment.md`、`deploy/agenthub.service`。
 - 用户发布：`POST /api/v1/publish/preview`（zip 或 .apkg raw，暂存；可带 `packageType=plain|apkg` 与 apkg 打包选项）→ `POST /api/v1/publish`（async；校验通过即 published；名称不可占用官方 `owner_id=0` 或他人包；APKG 包禁止明文导出/预览，只存 `data/apkg-artifacts/`）；旧管理写接口需管理员。
 - MCP/APKG：`src/mcp/server.ts`（`POST /mcp`）、`src/mcp/share-fetch.ts`、`src/apkg/apkg.ts`、`src/storage/apkg-artifacts.ts`；`AGENTHUB_SHARE_ORIGINS` 必填才能用 share_file 上传；apkg 只调完整版二进制 `pack`，绝不调用/实现 `seal`/`open`/`identity` 或读私钥。
 

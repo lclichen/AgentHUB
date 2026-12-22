@@ -191,18 +191,59 @@ test("official review lifecycle gates reviewed feed, direct install export and v
   assert.equal(versionDetail.body.version.reviewed, true);
   assert.ok(versionDetail.body.version.reviewedAt);
 
-  const feed = await jsonRequest(`${base}/api/v1/reviewed/packages?q=alice-reviewed`);
-  assert.equal(feed.status, 200);
+  const feedResponse = await fetch(`${base}/api/v1/reviewed/packages?q=alice-reviewed`);
+  assert.equal(feedResponse.status, 200);
+  const feedEtag = feedResponse.headers.get("etag");
+  assert.ok(feedEtag, "reviewed feed should expose ETag");
+  assert.equal(feedResponse.headers.get("cache-control"), "private, no-cache");
+  const feed = { status: feedResponse.status, body: await feedResponse.json() as any };
+  const cachedFeed = await fetch(`${base}/api/v1/reviewed/packages?q=alice-reviewed`, {
+    headers: { "If-None-Match": feedEtag! },
+  });
+  assert.equal(cachedFeed.status, 304);
+  assert.equal(await cachedFeed.text(), "");
   const reviewedItem = feed.body.items.find((item: any) => item.name === "alice-reviewed");
   assert.ok(reviewedItem);
   assert.equal(reviewedItem.reviewedVersion, "1.0.0");
   assert.equal(reviewedItem.digest, detailApproved.body.versions[0].digest);
   assert.equal(reviewedItem.downloadUrl, "/api/v1/reviewed/packages/alice-reviewed/export");
 
-  const reviewedDetail = await jsonRequest(`${base}/api/v1/reviewed/packages/alice-reviewed`);
-  assert.equal(reviewedDetail.status, 200);
+  const reviewedDetailResponse = await fetch(`${base}/api/v1/reviewed/packages/alice-reviewed`);
+  assert.equal(reviewedDetailResponse.status, 200);
+  const detailEtag = reviewedDetailResponse.headers.get("etag");
+  assert.ok(detailEtag, "reviewed detail should expose ETag");
+  const reviewedDetail = { status: reviewedDetailResponse.status, body: await reviewedDetailResponse.json() as any };
   assert.equal(reviewedDetail.body.digest, reviewedItem.digest);
   assert.equal(reviewedDetail.body.version.reviewed, true);
+  const cachedDetail = await fetch(`${base}/api/v1/reviewed/packages/alice-reviewed`, {
+    headers: { "If-None-Match": detailEtag! },
+  });
+  assert.equal(cachedDetail.status, 304);
+
+  // Author sees review progress in "my packages".
+  const aliceMineBefore = await jsonRequest(`${base}/api/v1/me/packages`, { headers: { Cookie: aliceCookie } });
+  const mineReviewed = aliceMineBefore.body.packages.find((item: any) => item.name === "alice-reviewed");
+  assert.equal(mineReviewed.reviewStatus, "approved");
+  assert.equal(mineReviewed.latestPublishedVersion, "1.0.0");
+  assert.equal(mineReviewed.reviewed, true);
+
+  // Direct install/update telemetry: reviewed install counter + metadata + audit.
+  const unauthInstall = await jsonRequest(`${base}/api/v1/reviewed/packages/alice-reviewed/install`, { method: "POST" });
+  assert.equal(unauthInstall.status, 401);
+  const reviewedInstall = await jsonRequest(`${base}/api/v1/reviewed/packages/alice-reviewed/install`, {
+    method: "POST",
+    headers: { Cookie: aliceCookie, "Content-Type": "application/json" },
+    body: JSON.stringify({ source: "pi-web-direct", fromVersion: "0.9.0" }),
+  });
+  assert.equal(reviewedInstall.status, 200, JSON.stringify(reviewedInstall.body));
+  assert.equal(reviewedInstall.body.version, "1.0.0");
+  assert.equal(reviewedInstall.body.digest, reviewedItem.digest);
+  assert.equal(reviewedInstall.body.reviewed, true);
+  assert.equal(reviewedInstall.body.source, "pi-web-direct");
+  assert.equal(reviewedInstall.body.fromVersion, "0.9.0");
+  assert.equal(reviewedInstall.body.installs, 1);
+  const detailAfterInstall = await jsonRequest(`${base}/api/v1/packages/alice-reviewed`);
+  assert.equal(detailAfterInstall.body.package.installs, 1);
 
   // Direct install/update export pins the reviewed digest and sets verification headers.
   const reviewedExport = await fetch(`${base}/api/v1/reviewed/packages/alice-reviewed/export`);
@@ -232,6 +273,10 @@ test("official review lifecycle gates reviewed feed, direct install export and v
   assert.equal(published2.status, 201, JSON.stringify(published2.body));
   assert.equal(published2.body.package.reviewed, false);
   assert.equal(published2.body.package.reviewedVersion, null);
+  const aliceMineUnreviewed = await jsonRequest(`${base}/api/v1/me/packages`, { headers: { Cookie: aliceCookie } });
+  const minePending = aliceMineUnreviewed.body.packages.find((item: any) => item.name === "alice-reviewed");
+  assert.equal(minePending.reviewStatus, "unreviewed");
+  assert.equal(minePending.latestPublishedVersion, "1.0.1");
   assert.equal((await jsonRequest(`${base}/api/v1/reviewed/packages/alice-reviewed`)).status, 404);
   const feedAfterNewVersion = await jsonRequest(`${base}/api/v1/reviewed/packages?q=alice-reviewed`);
   assert.equal(feedAfterNewVersion.body.items.length, 0);
