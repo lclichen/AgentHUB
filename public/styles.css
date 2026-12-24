@@ -342,17 +342,26 @@ code { font-family: var(--mono); font-size: 0.92em; background: var(--surface-so
 .pkg-title-wrap { min-width: 0; flex: 1; }
 .pkg-title { margin: 0; font-size: 16px; font-weight: 700; color: #18203a; line-height: 1.35; overflow-wrap: anywhere; }
 .pkg-author { margin-top: 3px; font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.official-badge {
+.official-badge,
+.reviewed-badge {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 3px;
-  font-size: 10px;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
   font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  vertical-align: middle;
+  box-sizing: border-box;
+}
+.official-badge {
   color: #b45309;
   background: #fff4dd;
   border: 1px solid #f8dfb4;
-  padding: 1px 6px;
-  border-radius: 999px;
 }
 .category-badge {
   display: inline-flex;
@@ -526,6 +535,8 @@ textarea { resize: vertical; line-height: 1.6; }
 .detail-icon { width: 74px; height: 74px; border-radius: 20px; font-size: 38px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .detail-head-info { flex: 1; min-width: 0; }
 .detail-head-info h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -0.6px; line-height: 1.25; }
+.detail-head-info h1.detail-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.detail-title-badges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .detail-desc { margin: 12px 0 0; color: var(--text-soft); font-size: 14px; line-height: 1.75; white-space: pre-wrap; }
 .detail-meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
 .detail-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--border); }
@@ -765,7 +776,7 @@ textarea { resize: vertical; line-height: 1.6; }
 @media (max-width: 720px) { .publish-type-row { grid-template-columns: 1fr; } }
 
 /* official review badge */
-.reviewed-badge { display: inline-flex; align-items: center; gap: 2px; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; color: #166534; background: #dcfce7; border: 1px solid #86efac; white-space: nowrap; vertical-align: middle; }
-.reviewed-badge.small { font-size: 10px; padding: 0 5px; margin-left: 4px; }
+.reviewed-badge { color: #166534; background: #dcfce7; border: 1px solid #86efac; }
+.reviewed-badge.small { height: 16px; padding: 0 5px; font-size: 10px; margin-left: 4px; }
 .review-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
 .review-note { width: 200px; border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px; background: var(--bg); color: var(--text); font-size: 12px; }

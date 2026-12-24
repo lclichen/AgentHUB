@@ -692,7 +692,7 @@ async function renderDetail(name, params) {
             <div class="detail-hero-top">
               <span class="detail-icon cat-${esc(pkg.category || "productivity")}">${esc(pkg.icon || "📦")}</span>
               <div class="detail-head-info">
-                <h1>${esc(pkg.title)} ${pkg.official ? `<span class="official-badge">官方</span>` : ""}${isReviewed ? `<span class="reviewed-badge">✓ 官方已审核</span>` : ""}</h1>
+                <h1 class="detail-title"><span class="detail-title-text">${esc(pkg.title)}</span>${pkg.official || isReviewed ? `<span class="detail-title-badges">${pkg.official ? `<span class="official-badge">官方</span>` : ""}${isReviewed ? `<span class="reviewed-badge">✓ 官方已审核</span>` : ""}</span>` : ""}</h1>
                 <div class="detail-meta-row">
                   <span class="category-badge">${esc(pkg.categoryName || "效率通用")}</span>
                   <span class="tag">v${esc(selectedVersion.version)}</span>
